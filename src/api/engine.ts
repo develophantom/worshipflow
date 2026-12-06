@@ -49,6 +49,15 @@ export interface Telemetry {
   active_groove_slot: number;
   pending_groove_slot: number | null;
   slot_crossfade_progress: number;
+  /** Layer 2 step sequencer: is it the active source, and where is the playhead. */
+  pattern_mode: boolean;
+  pattern_step: number;
+  pattern_recording: boolean;
+  /** Bumped on each step-record write; names the step that was just written. */
+  record_revision: number;
+  record_voice: number;
+  record_step: number;
+  record_velocity: number;
 }
 
 export interface EngineInfo {
@@ -153,6 +162,59 @@ export function extractFileTitle(filePath: string): string {
   const parts = filePath.split(/[/\\]/);
   const name = parts[parts.length - 1] || filePath;
   return name.replace(/\.[^/.]+$/, "") || name;
+}
+
+/* ── MIDI control surface ─────────────────────────────────────────────── */
+
+export type MidiTrigger =
+  | { kind: "note"; channel: number; note: number }
+  | { kind: "cc"; channel: number; controller: number }
+  | { kind: "program_change"; channel: number; program: number };
+
+export type MidiAction =
+  | { kind: "toggle_play" }
+  | { kind: "stop" }
+  | { kind: "trigger_count_in" }
+  | { kind: "toggle_pad" }
+  | { kind: "arm_percussion_bar_sync" }
+  | { kind: "trigger_one_shot"; id: number }
+  | { kind: "apply_scene"; index: number }
+  | { kind: "set_master_volume" }
+  | { kind: "set_layer_volume"; layer: LayerId }
+  | { kind: "set_layer_filter"; layer: LayerId }
+  | { kind: "trigger_drum"; voice: number }
+  | { kind: "toggle_pattern_record" };
+
+export interface MidiBinding {
+  trigger: MidiTrigger;
+  action: MidiAction;
+}
+
+export interface MidiPortInfo {
+  id: string;
+  name: string;
+}
+
+export interface MidiFeedback {
+  trigger: MidiTrigger;
+  label: string;
+  value: number;
+  /** True when this message completed a pending Learn. */
+  learned: boolean;
+}
+
+/** Stable key for comparing actions across the IPC boundary. */
+export function midiActionKey(action: MidiAction): string {
+  if ("id" in action) return `${action.kind}:${action.id}`;
+  if ("index" in action) return `${action.kind}:${action.index}`;
+  if ("layer" in action) return `${action.kind}:${action.layer}`;
+  return action.kind;
+}
+
+export function describeMidiTrigger(t: MidiTrigger): string {
+  if (t.kind === "note") return `Note ${t.note} · ch${t.channel + 1}`;
+  if (t.kind === "cc") return `CC ${t.controller} · ch${t.channel + 1}`;
+  return `PC ${t.program} · ch${t.channel + 1}`;
 }
 
 export const engineApi = {
@@ -274,6 +336,44 @@ export const engineApi = {
     invoke<void>("set_metronome", { enabled, volume, countInBars }),
 
   triggerCountIn: () => invoke<void>("trigger_count_in"),
+
+  // ── Layer 2 step sequencer (prototype) ──
+  setPercussionPatternMode: (enabled: boolean) =>
+    invoke<void>("set_percussion_pattern_mode", { enabled }),
+  setPatternStep: (voice: number, step: number, velocity: number) =>
+    invoke<void>("set_pattern_step", { voice, step, velocity }),
+  setPatternSwing: (swing: number) => invoke<void>("set_pattern_swing", { swing }),
+  setPatternLength: (steps: number) => invoke<void>("set_pattern_length", { steps }),
+  setPatternStepsPerBar: (steps: number) =>
+    invoke<void>("set_pattern_steps_per_bar", { steps }),
+  clearPattern: () => invoke<void>("clear_pattern"),
+  setPatternRecord: (enabled: boolean) =>
+    invoke<void>("set_pattern_record", { enabled }),
+  triggerDrumVoice: (voice: number, velocity: number) =>
+    invoke<void>("trigger_drum_voice", { voice, velocity }),
+
+  // ── MIDI control surface ──
+  listMidiInputs: () => invoke<MidiPortInfo[]>("list_midi_inputs"),
+  midiStatus: () => invoke<string | null>("midi_status"),
+  connectMidiInput: (portName: string) =>
+    invoke<void>("connect_midi_input", { portName }),
+  disconnectMidiInput: () => invoke<void>("disconnect_midi_input"),
+  listMidiBindings: () => invoke<MidiBinding[]>("list_midi_bindings"),
+  startMidiLearn: (action: MidiAction) => invoke<void>("start_midi_learn", { action }),
+  cancelMidiLearn: () => invoke<void>("cancel_midi_learn"),
+  clearMidiBinding: (action: MidiAction) =>
+    invoke<void>("clear_midi_binding", { action }),
+  resetMidiBindings: () => invoke<MidiBinding[]>("reset_midi_bindings"),
+  setMidiScenes: (scenes: SceneMix[]) => invoke<void>("set_midi_scenes", { scenes }),
+  /** Re-arm soft-takeover after a non-MIDI change so the fader cannot jump. */
+  midiNotifyValue: (action: MidiAction, value: number) =>
+    invoke<void>("midi_notify_value", { action, value }),
+
+  subscribeMidi(onEvent: (f: MidiFeedback) => void): Promise<void> {
+    const channel = new Channel<MidiFeedback>();
+    channel.onmessage = onEvent;
+    return invoke<void>("subscribe_midi", { onEvent: channel });
+  },
 
   async pickExportPath(defaultName: string): Promise<string | null> {
     const selected = await save({

@@ -6,6 +6,7 @@ pub mod exporter;
 pub mod fx;
 pub mod oneshot;
 pub mod pad_synth;
+pub mod sequencer;
 pub mod types;
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ signalsmith-stretch = "0.1.3"
 rtrb = "0.4"
 triple_buffer = "9"
 hound = "3.5"
+midir = "0.11.1"
 
 
 # Keep real-time audio DSP, C++ time-stretching, and file decoding fast in `tauri dev`.

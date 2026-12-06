@@ -2,6 +2,7 @@ use crate::audio::deck::Deck;
 use crate::audio::fx::{BiquadStereo, ShimmerReverb, ThreeBandEq, VocalAttenuator};
 use crate::audio::oneshot::OneShotPool;
 use crate::audio::pad_synth::PadSynth;
+use crate::audio::sequencer::StepSequencer;
 use crate::audio::types::{
     AudioClip, EngineCmd, LayerId, SlotSwitchMode, SmoothedParam, Telemetry,
 };
@@ -172,6 +173,10 @@ pub struct RealtimeDsp {
     percussion_sync_pending: Option<bool>,
     percussion_gate: SmoothedParam,
 
+    // Layer 2 alternative source: built-in step sequencer (prototype)
+    sequencer: StepSequencer,
+    percussion_pattern_mode: bool,
+
     // FX & mixing
     strips: [LayerStrip; 3],
     vocal_attenuator: VocalAttenuator,
@@ -208,6 +213,8 @@ impl RealtimeDsp {
             percussion_active: false,
             percussion_sync_pending: None,
             percussion_gate: SmoothedParam::new(0.0),
+            sequencer: StepSequencer::new(sr),
+            percussion_pattern_mode: false,
             strips: [
                 LayerStrip::new(sr, 0.88, 20_000.0, 0.12), // Groove
                 LayerStrip::new(sr, 0.78, 18_000.0, 0.08), // Percussion
@@ -765,6 +772,36 @@ impl RealtimeDsp {
                 self.last_beat_index = 255;
                 self.metronome.count_in_remaining_beats = self.metronome.count_in_bars * 4;
             }
+
+            // ── Layer 2 step sequencer (prototype) ──
+            EngineCmd::SetPercussionPatternMode(on) => {
+                self.percussion_pattern_mode = on;
+                self.sequencer.reset();
+                if on {
+                    // Open the Layer 2 gate so the pattern is audible at once;
+                    // bar-sync in/out still works exactly as it does for a clip.
+                    self.percussion_sync_pending = None;
+                    self.percussion_active = true;
+                    self.percussion_gate.set_target(1.0, 0.02, self.sample_rate);
+                } else {
+                    self.percussion_active = false;
+                    self.percussion_gate.set_target(0.0, 0.02, self.sample_rate);
+                }
+            }
+            EngineCmd::SetPatternStep {
+                voice,
+                step,
+                velocity,
+            } => self.sequencer.set_step(voice, step, velocity),
+            EngineCmd::SetPatternSwing(v) => self.sequencer.set_swing(v),
+            EngineCmd::SetPatternLength(v) => self.sequencer.set_length(v),
+            EngineCmd::SetPatternStepsPerBar(v) => self.sequencer.set_steps_per_bar(v),
+            EngineCmd::ClearPattern => self.sequencer.clear(),
+            EngineCmd::TriggerDrumVoice { voice, velocity } => {
+                let running = self.is_playing;
+                self.sequencer.trigger_live(voice, velocity, running);
+            }
+            EngineCmd::SetPatternRecord(on) => self.sequencer.set_recording(on),
         }
         None
     }
@@ -956,14 +993,30 @@ impl RealtimeDsp {
                 (0.0, 0.0)
             };
 
-            // 3. Render Layer 2: Percussion Lift (Bar-Synced)
+            // 3. Render Layer 2: Percussion Lift (Bar-Synced) — audio clip or
+            //    the built-in step sequencer, whichever is the active source.
             let perc_gate = self.percussion_gate.next();
-            let (p_raw_l, p_raw_r) = if self.is_playing && perc_gate > 1e-5 {
-                let (l, r) = self.percussion_deck.render_frame();
-                (l * perc_gate, r * perc_gate)
-            } else {
-                (0.0, 0.0)
-            };
+
+            // Bar-sync gates whether *steps fire*, not the drum output, so a
+            // gate close never chops a ringing tail — and so pads played by
+            // hand stay audible even when the pattern is synced out.
+            if self.percussion_pattern_mode && self.is_playing && perc_gate > 0.5 {
+                let abs_beats = self.bar_count as f64 * 4.0 + self.beat_phase;
+                self.sequencer.tick(abs_beats);
+            } else if !self.is_playing {
+                self.sequencer.reset_step_latch();
+            }
+            let (kit_l, kit_r) = self.sequencer.render_frame();
+
+            let (deck_l, deck_r) =
+                if !self.percussion_pattern_mode && self.is_playing && perc_gate > 1e-5 {
+                    let (l, r) = self.percussion_deck.render_frame();
+                    (l * perc_gate, r * perc_gate)
+                } else {
+                    (0.0, 0.0)
+                };
+
+            let (p_raw_l, p_raw_r) = (deck_l + kit_l, deck_r + kit_r);
 
             // 4. Render Layer 3: Key-Locked Dual-Voice Ambient Pad (can sustain even when groove is paused!)
             let (pad_raw_l, pad_raw_r) = self.pad_synth.render_frame();
@@ -1037,6 +1090,13 @@ impl RealtimeDsp {
             slot_crossfade_progress: self.slot_crossfade.map_or(0.0, |xf| {
                 (xf.elapsed_frames as f32 / xf.total_frames.max(1) as f32).clamp(0.0, 1.0)
             }),
+            pattern_mode: self.percussion_pattern_mode,
+            pattern_step: self.sequencer.current_step(),
+            pattern_recording: self.sequencer.is_recording(),
+            record_revision: self.sequencer.record_revision,
+            record_voice: self.sequencer.record_voice,
+            record_step: self.sequencer.record_step,
+            record_velocity: self.sequencer.record_velocity,
         }
     }
 }

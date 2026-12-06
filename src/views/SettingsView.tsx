@@ -12,6 +12,7 @@ import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
+import { MidiPanel } from "@/components/console/MidiPanel";
 import { useConsole } from "@/state/console";
 import { ViewShell } from "@/views/LibraryView";
 
@@ -219,6 +220,8 @@ export function SettingsView() {
               />
             </div>
           </div>
+
+          <MidiPanel />
 
           <div className="bg-panel flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto rounded-xl border border-border/60 p-3">
             <span className="etch-label">Stage shortcuts</span>
