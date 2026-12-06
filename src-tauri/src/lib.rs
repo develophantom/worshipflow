@@ -83,6 +83,7 @@ pub fn run() {
             commands::load_audio_file,
             commands::load_groove_slot,
             commands::switch_groove_slot,
+            commands::set_slot_bpm_sync,
             commands::clear_groove_slot,
             commands::clear_layer_clip,
             commands::set_layer_volume,

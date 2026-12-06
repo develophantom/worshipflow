@@ -139,6 +139,7 @@ pub enum EngineCmd {
         mode: SlotSwitchMode,
         crossfade_secs: f32,
     },
+    SetSlotBpmSync(bool),
     ClearGrooveSlot {
         slot: u8,
     },

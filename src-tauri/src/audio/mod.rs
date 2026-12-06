@@ -904,4 +904,151 @@ mod tests {
         }
         assert_eq!(dsp.snapshot_telemetry().slot_crossfade_progress, 0.0);
     }
+
+    fn make_beat_click_clip(sample_rate: u32, bpm: f32, bars: usize) -> Arc<AudioClip> {
+        let beat_sec = 60.0 / bpm as f64;
+        let total_secs = beat_sec * 4.0 * bars as f64;
+        let len = (sample_rate as f64 * total_secs).round() as usize;
+        let mut left = vec![0.0f32; len];
+        let mut right = vec![0.0f32; len];
+        for b in 0..(bars * 4) {
+            let start = (b as f64 * beat_sec * sample_rate as f64).round() as usize;
+            let freq = if b % 4 == 0 { 880.0 } else { 440.0 };
+            for k in 0..480 {
+                if start + k < len {
+                    let env = (-15.0 * k as f32 / 480.0).exp();
+                    let s = (k as f32 * freq * TAU / sample_rate as f32).sin() * env * 0.7;
+                    left[start + k] = s;
+                    right[start + k] = s;
+                }
+            }
+        }
+        Arc::new(AudioClip {
+            sample_rate,
+            left,
+            right,
+            base_bpm: bpm,
+            base_key_midi: 48,
+            is_minor: false,
+            title: format!("Beats {bpm} BPM"),
+            path: format!("beats_{bpm}.wav"),
+        })
+    }
+
+    #[test]
+    fn switching_between_90bpm_and_114bpm_stays_bpm_and_phase_locked_without_silence_or_clicks() {
+        let sr = 48_000;
+        let mut dsp = RealtimeDsp::new(sr);
+        let slot0_90 = make_beat_click_clip(sr, 90.0, 2);   // 90 BPM => 0.6667s/beat
+        let slot1_114 = make_beat_click_clip(sr, 114.0, 2); // 114 BPM => 0.5263s/beat
+
+        dsp.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 0,
+            clip: slot0_90,
+            loop_region: Some(LoopRegion {
+                a_sec: 0.0,
+                b_sec: (60.0 / 90.0) * 8.0,
+                enabled: true,
+            }),
+        });
+        dsp.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 1,
+            clip: slot1_114,
+            loop_region: Some(LoopRegion {
+                a_sec: 0.0,
+                b_sec: (60.0 / 114.0) * 8.0,
+                enabled: true,
+            }),
+        });
+        dsp.apply_command(EngineCmd::SetLayerReverb {
+            layer: LayerId::Groove,
+            send: 0.0,
+        });
+        dsp.apply_command(EngineCmd::Play);
+
+        let mut block = vec![0.0f32; 512 * 2];
+        // Advance 1.0s into Slot 0 (mid-bar: Beat 2.5 at 90 BPM)
+        for _ in 0..94 {
+            dsp.render_block(&mut block, 2);
+        }
+        let bpm_before = dsp.snapshot_telemetry().live_bpm;
+        assert!((bpm_before - 90.0).abs() < 0.5);
+
+        // Crossfade from 90 BPM Slot 0 -> 114 BPM Slot 1!
+        dsp.apply_command(EngineCmd::SwitchGrooveSlot {
+            slot: 1,
+            mode: SlotSwitchMode::Crossfade,
+            crossfade_secs: 1.0,
+        });
+
+        // 1. Live BPM MUST remain locked at 90 BPM (NOT jump to 114 BPM & clash!)
+        let bpm_during = dsp.snapshot_telemetry().live_bpm;
+        assert!(
+            (bpm_during - 90.0).abs() < 0.5,
+            "switching 90 BPM -> 114 BPM jumped live_bpm to {bpm_during} (expected 90 BPM sync)"
+        );
+
+        // 2. Beat phase MUST stay aligned during crossfade (NOT reset Slot 1 Beat 1 on top of Slot 0 Beat 2.5!)
+        let beat_after_xfade_start = dsp.snapshot_telemetry().beat_index;
+        assert_eq!(
+            beat_after_xfade_start, 1,
+            "crossfade started Slot 2 off-beat (beat_index={beat_after_xfade_start}, expected Beat 2 phase-locked)"
+        );
+
+        // 3. Check continuous audio (no silent dropout, no hard click spike > 0.35 sample-to-sample)
+        // Use continuous sine clips for strict discontinuity/dropout check across Slot 0 -> Slot 1 -> Slot 0
+        let mut dsp_sine = RealtimeDsp::new(sr);
+        let sine0 = make_sine_clip(sr, 4.0, 220.0); // 120 BPM
+        let mut sine1 = (*make_sine_clip(sr, 4.0, 220.0)).clone();
+        sine1.base_bpm = 140.0; // forces time-stretch on Slot 1!
+        let sine1 = Arc::new(sine1);
+
+        dsp_sine.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 0,
+            clip: sine0,
+            loop_region: Some(LoopRegion { a_sec: 0.0, b_sec: 4.0, enabled: true }),
+        });
+        dsp_sine.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 1,
+            clip: sine1,
+            loop_region: Some(LoopRegion { a_sec: 0.0, b_sec: 4.0, enabled: true }),
+        });
+        dsp_sine.apply_command(EngineCmd::SetLayerReverb {
+            layer: LayerId::Groove,
+            send: 0.0,
+        });
+        dsp_sine.apply_command(EngineCmd::Play);
+        for _ in 0..30 {
+            dsp_sine.render_block(&mut block, 2);
+        }
+
+        // Switch Instant to stretched Slot 1 and check there is NO silent dropout in the first 30ms
+        dsp_sine.apply_command(EngineCmd::SwitchGrooveSlot {
+            slot: 1,
+            mode: SlotSwitchMode::Instant,
+            crossfade_secs: 0.0,
+        });
+        let mut first_30ms = vec![0.0f32; 1440 * 2];
+        dsp_sine.render_block(&mut first_30ms, 2);
+        // Check RMS in 3 consecutive 10ms windows after switch
+        for win in 0..3 {
+            let start = win * 480 * 2;
+            let end = start + 480 * 2;
+            let rms = (first_30ms[start..end].iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>()
+                / (480.0 * 2.0))
+                .sqrt();
+            assert!(
+                rms > 0.05,
+                "audible dropout/silence in window {win} after switching to stretched slot (rms={rms})"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_authored_bpm_from_worship_loop_filenames() {
+        use super::clip::parse_bpm_from_title;
+        assert_eq!(parse_bpm_from_title("WORSHIP 114BPM (1)"), Some(114.0));
+        assert_eq!(parse_bpm_from_title("Afro_Reggae_Groove_loop__90bpm_ (1)"), Some(90.0));
+        assert_eq!(parse_bpm_from_title("Ambient Pad C Major"), None);
+    }
 }

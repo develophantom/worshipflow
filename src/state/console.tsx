@@ -192,6 +192,11 @@ function useConsoleState() {
   const [loadingSlot, setLoadingSlot] = useState<0 | 1 | null>(null);
   const [slotSwitchMode, setSlotSwitchMode] = useState<SlotSwitchMode>("bar_sync");
   const [slotCrossfadeSecs, setSlotCrossfadeSecs] = useState<number>(1.5);
+  const [slotBpmSync, setSlotBpmSync] = useState<boolean>(true);
+  const slotBpmSyncRef = useRef(true);
+  slotBpmSyncRef.current = slotBpmSync;
+  const liveBpmRef = useRef(120);
+  liveBpmRef.current = telemetry.live_bpm;
   const activeGrooveSlot: 0 | 1 = telemetry.active_groove_slot === 1 ? 1 : 0;
   const activeGrooveSlotRef = useRef<0 | 1>(0);
   activeGrooveSlotRef.current = activeGrooveSlot;
@@ -741,6 +746,17 @@ function useConsoleState() {
     [flashStatus],
   );
 
+  const handleToggleSlotBpmSync = useCallback(async () => {
+    const next = !slotBpmSyncRef.current;
+    setSlotBpmSync(next);
+    await engineApi.setSlotBpmSync(next);
+    flashStatus(
+      next
+        ? "Slot BPM Sync ON — Slot 1 & Slot 2 stay locked to the same BPM"
+        : "Slot BPM Sync OFF — each slot plays at its own native BPM",
+    );
+  }, [flashStatus]);
+
   // Sync waveform, BPM, key & pad seamlessly the exact moment DSP flips active_groove_slot
   useEffect(() => {
     if (activeGrooveSlot === prevActiveSlotRef.current) return;
@@ -749,6 +765,12 @@ function useConsoleState() {
     if (!slotState) return;
     setGrooveMeta(slotState.meta);
     setBaseBpm(slotState.baseBpm);
+    if (slotBpmSyncRef.current && slotState.baseBpm > 0 && liveBpmRef.current > 0) {
+      const syncedPct = Math.round(
+        Math.min(200, Math.max(40, (liveBpmRef.current / slotState.baseBpm) * 100)) * 10,
+      ) / 10;
+      setTempoPercent(syncedPct);
+    }
     setSourceKeyMidi(slotState.meta.detected_key_midi);
     setSourceIsMinor(slotState.meta.is_minor);
     setLoopRegion(slotState.loopRegion);
@@ -2106,6 +2128,8 @@ function useConsoleState() {
     setSlotSwitchMode,
     slotCrossfadeSecs,
     setSlotCrossfadeSecs,
+    slotBpmSync,
+    handleToggleSlotBpmSync,
     stageLoopInSlot,
     handlePickSlot,
     handleSwitchSlot,

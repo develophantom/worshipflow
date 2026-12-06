@@ -130,7 +130,7 @@ export function ShapePanel() {
               onValueChange={(v) => handleChangeOriginalKey(48 + Number(v), sourceIsMinor)}
             >
               <SelectTrigger
-                className="h-6 w-[62px] px-1.5 font-mono text-[10px]"
+                className="h-6 w-auto min-w-[76px] gap-1 px-2 font-mono text-[10px]"
                 aria-label="Track original key"
                 title="Calibrate track's original root key"
               >

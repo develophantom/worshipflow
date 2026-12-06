@@ -135,6 +135,10 @@ struct SlotCrossfade {
     to_slot: usize,
     elapsed_frames: u32,
     total_frames: u32,
+    /// When true (Sync OFF + mismatched BPMs), fades out `from_slot` over 0..50% and
+    /// fades in `to_slot` from Beat 1 over 50..100% so differing tempos never clash.
+    dip_fade: bool,
+    dip_to_started: bool,
 }
 
 /// Complete real-time DSP graph owned exclusively by the `cpal` audio thread
@@ -157,6 +161,7 @@ pub struct RealtimeDsp {
     // Three worship layers (Layer 1 has 2 hot-swappable groove slots for rapid switching)
     groove_decks: [Deck; 2],
     active_groove_slot: usize,
+    slot_bpm_sync: bool,
     pending_slot_switch: Option<PendingSlotSwitch>,
     slot_crossfade: Option<SlotCrossfade>,
     percussion_deck: Deck,
@@ -195,6 +200,7 @@ impl RealtimeDsp {
             last_beat_index: 255,
             groove_decks: [Deck::new(sr, false), Deck::new(sr, false)],
             active_groove_slot: 0,
+            slot_bpm_sync: true,
             pending_slot_switch: None,
             slot_crossfade: None,
             percussion_deck: Deck::new(sr, true),
@@ -227,10 +233,16 @@ impl RealtimeDsp {
     }
 
     #[inline]
-    fn effective_base_bpm(&self) -> f32 {
-        self.groove_base_bpms[self.active_groove_slot]
-            .unwrap_or_else(|| self.active_groove().base_bpm())
+    fn slot_base_bpm(&self, slot: usize) -> f32 {
+        let idx = slot.min(1);
+        self.groove_base_bpms[idx]
+            .unwrap_or_else(|| self.groove_decks[idx].base_bpm())
             .clamp(40.0, 220.0)
+    }
+
+    #[inline]
+    fn effective_base_bpm(&self) -> f32 {
+        self.slot_base_bpm(self.active_groove_slot)
     }
 
     #[inline]
@@ -298,22 +310,39 @@ impl RealtimeDsp {
         } else {
             0.0
         };
-        for deck in &mut self.groove_decks {
-            deck.set_tempo_ratio(self.tempo_ratio);
-            deck.set_pitch_semitones(groove_pitch);
+        let master_bpm = self.live_bpm();
+        let active = self.active_groove_slot;
+
+        for idx in 0..2 {
+            let ratio = if idx == active || !self.slot_bpm_sync {
+                self.tempo_ratio
+            } else {
+                // Keep standby slot tempo-locked to the active slot's live BPM so switching
+                // and crossfading between e.g. 90 BPM and 114 BPM never clashes or trainwrecks.
+                let standby_base = self.slot_base_bpm(idx);
+                (master_bpm / standby_base).clamp(0.4, 2.2)
+            };
+            self.groove_decks[idx].set_tempo_ratio(ratio);
+            self.groove_decks[idx].set_pitch_semitones(groove_pitch);
         }
 
         // Lock Layer 2 Percussion loop to the Master Live BPM without changing drum pitch
         let perc_base = self.percussion_deck.base_bpm().clamp(40.0, 220.0);
-        let perc_ratio = (self.live_bpm() / perc_base).clamp(0.4, 2.2);
+        let perc_ratio = (master_bpm / perc_base).clamp(0.4, 2.2);
         self.percussion_deck.set_tempo_ratio(perc_ratio);
         self.percussion_deck.set_pitch_semitones(0.0);
     }
 
-    /// Commits a switch to `target_slot` (0 or 1), seeking the incoming slot to its
-    /// loop anchor, resetting BAR 1 / Beat 1 onto the new loop start, and starting an
-    /// equal-power crossfade from the previous slot when `crossfade_secs > 0`.
-    fn commit_slot_switch(&mut self, target_slot: usize, crossfade_secs: f32) {
+    /// Commits a switch to `target_slot` (0 or 1), preserving master BPM and beat phase
+    /// when `slot_bpm_sync` is enabled, reusing pre-cued standby audio for zero-spike
+    /// downbeat transitions, and using a clean V-curve dip-fade if Sync is OFF on
+    /// mismatched BPMs so conflicting tempos never overlap.
+    fn commit_slot_switch(
+        &mut self,
+        target_slot: usize,
+        crossfade_secs: f32,
+        phase_match_crossfade: bool,
+    ) {
         let slot = target_slot.min(1);
         if !self.groove_decks[slot].has_clip() {
             return;
@@ -325,19 +354,54 @@ impl RealtimeDsp {
             return;
         }
 
-        let start_sec = self.groove_decks[slot].loop_anchor_sec();
-        self.groove_decks[slot].seek_sec(start_sec);
-        let _ = self.groove_decks[slot].take_loop_wrapped();
+        let prev_live_bpm = self.live_bpm();
+        let prev_beat_phase = self.beat_phase;
+        let prev_bar_count = self.bar_count;
+        let prev_base_bpm = self.slot_base_bpm(prev_slot);
+        let target_base_bpm = self.slot_base_bpm(slot);
+
+        // When BPM Sync is ON, adjust master tempo_ratio so live_bpm stays locked continuously
+        // across the switch (e.g. 90 BPM -> 114 BPM stays at 90 BPM without a tempo jump!).
+        if self.slot_bpm_sync && self.groove_decks[prev_slot].has_clip() {
+            self.tempo_ratio = (prev_live_bpm / target_base_bpm).clamp(0.4, 2.0);
+        }
 
         self.active_groove_slot = slot;
         self.track_ended = false;
-        self.beat_phase = 0.0;
-        self.bar_count = 0;
-        self.last_beat_index = 255;
         self.sync_deck_rates();
 
-        if self.percussion_active && self.percussion_deck.has_clip() {
-            self.percussion_deck.seek_sec(0.0);
+        let anchor_sec = self.groove_decks[slot].loop_anchor_sec();
+        let bpm_mismatch = !self.slot_bpm_sync
+            && ((prev_base_bpm - target_base_bpm).abs() / prev_base_bpm.max(40.0)) > 0.03;
+        let use_dip_fade = phase_match_crossfade && bpm_mismatch && crossfade_secs >= 0.05;
+
+        if phase_match_crossfade && self.slot_bpm_sync && self.is_playing {
+            // Beat-phase-locked crossfade: start incoming slot at the EXACT matching beat phase
+            // of the outgoing slot so Beat 1/2/3/4 align dead-on during the entire blend!
+            let beat_sec = 60.0 / target_base_bpm as f64;
+            let loop_len = self.groove_decks[slot]
+                .active_loop_bounds_sec()
+                .map(|(a, b)| (b - a).max(0.05))
+                .unwrap_or_else(|| self.groove_decks[slot].duration_sec().max(0.05));
+            let offset = (prev_beat_phase * beat_sec).rem_euclid(loop_len);
+            let target_sec = anchor_sec + offset;
+            self.groove_decks[slot].cue_sec_silent(target_sec, offset < 1e-3);
+            let _ = self.groove_decks[slot].take_loop_wrapped();
+            self.beat_phase = prev_beat_phase;
+            self.bar_count = prev_bar_count;
+            self.last_beat_index = (prev_beat_phase.floor() as u8) % 4;
+        } else {
+            // Start cleanly at Loop A (Bar 1, Beat 1); skip redundant re-priming if already pre-cued!
+            if !self.groove_decks[slot].is_cued_at_loop_start() {
+                self.groove_decks[slot].cue_sec_silent(anchor_sec, true);
+            }
+            let _ = self.groove_decks[slot].take_loop_wrapped();
+            self.beat_phase = 0.0;
+            self.bar_count = 0;
+            self.last_beat_index = 255;
+            if self.percussion_active && self.percussion_deck.has_clip() {
+                self.percussion_deck.seek_sec(0.0);
+            }
         }
 
         if self.is_playing && crossfade_secs > 0.0 && self.groove_decks[prev_slot].has_clip() {
@@ -349,6 +413,8 @@ impl RealtimeDsp {
                 to_slot: slot,
                 elapsed_frames: 0,
                 total_frames,
+                dip_fade: use_dip_fade,
+                dip_to_started: !use_dip_fade,
             });
         } else {
             self.slot_crossfade = None;
@@ -491,6 +557,11 @@ impl RealtimeDsp {
                     if self.percussion_deck.has_clip() {
                         self.percussion_deck.seek_sec(0.0);
                     }
+                } else {
+                    // Pre-cue standby slot at its loop anchor (with stretched first chunk warm)
+                    // so switching on a downbeat has zero FFT latency spike and zero silence!
+                    let start = self.groove_decks[idx].loop_anchor_sec();
+                    self.groove_decks[idx].cue_sec_silent(start, true);
                 }
                 return old;
             }
@@ -509,27 +580,44 @@ impl RealtimeDsp {
                 }
                 match mode {
                     SlotSwitchMode::Instant => {
-                        self.commit_slot_switch(target, 0.008);
+                        self.commit_slot_switch(target, 0.012, false);
                         self.is_playing = true;
                         self.metronome.count_in_remaining_beats = 0;
                     }
                     SlotSwitchMode::Crossfade => {
-                        self.commit_slot_switch(target, crossfade_secs.clamp(0.05, 8.0));
+                        self.commit_slot_switch(target, crossfade_secs.clamp(0.05, 8.0), true);
                         self.is_playing = true;
                         self.metronome.count_in_remaining_beats = 0;
                     }
                     SlotSwitchMode::BarSync => {
                         if self.is_playing && self.active_groove().has_clip() {
+                            // Pre-cue standby slot NOW (before the downbeat) so the downbeat
+                            // switch does zero STFT reset work inside the audio callback!
+                            self.sync_deck_rates();
+                            if !self.groove_decks[target].is_cued_at_loop_start() {
+                                let start = self.groove_decks[target].loop_anchor_sec();
+                                self.groove_decks[target].cue_sec_silent(start, true);
+                            }
                             self.pending_slot_switch = Some(PendingSlotSwitch {
                                 target_slot: target,
-                                crossfade_secs: 0.008,
+                                crossfade_secs: 0.012,
                             });
                         } else {
-                            self.commit_slot_switch(target, 0.0);
+                            self.commit_slot_switch(target, 0.0, false);
                             self.is_playing = true;
                             self.metronome.count_in_remaining_beats = 0;
                         }
                     }
+                }
+            }
+            EngineCmd::SetSlotBpmSync(sync) => {
+                self.slot_bpm_sync = sync;
+                self.sync_deck_rates();
+                // Re-cue standby slot at new synced/native rate if loaded
+                let standby = 1 - self.active_groove_slot;
+                if self.groove_decks[standby].has_clip() && self.slot_crossfade.is_none() {
+                    let start = self.groove_decks[standby].loop_anchor_sec();
+                    self.groove_decks[standby].cue_sec_silent(start, true);
                 }
             }
             EngineCmd::ClearGrooveSlot { slot } => {
@@ -759,7 +847,11 @@ impl RealtimeDsp {
                         // Downbeat bar-sync triggers (Layer 2 Percussion + queued Groove Slot 1<->2)
                         if is_downbeat {
                             if let Some(pending) = self.pending_slot_switch.take() {
-                                self.commit_slot_switch(pending.target_slot, pending.crossfade_secs);
+                                self.commit_slot_switch(
+                                    pending.target_slot,
+                                    pending.crossfade_secs,
+                                    false,
+                                );
                                 self.last_beat_index = 0;
                                 base_bpm = self.effective_base_bpm() as f64;
                             }
@@ -811,23 +903,44 @@ impl RealtimeDsp {
                 }
             }
 
-            // 2. Render Layer 1: Main Groove (with dual-slot equal-power crossfade when switching)
+            // 2. Render Layer 1: Main Groove (with dual-slot equal-power crossfade or V-dip fade)
             let (g_raw_l, g_raw_r) = if self.is_playing {
                 let (l, r) = if let Some(mut xf) = self.slot_crossfade {
-                    let (fl, fr) = self.groove_decks[xf.from_slot].render_frame();
-                    let (tl, tr) = self.groove_decks[xf.to_slot].render_frame();
                     let t = (xf.elapsed_frames as f32 / xf.total_frames.max(1) as f32)
                         .clamp(0.0, 1.0);
-                    let angle = t * std::f32::consts::FRAC_PI_2;
-                    let g_out = angle.cos();
-                    let g_in = angle.sin();
+                    let mixed = if xf.dip_fade {
+                        // Sync OFF with mismatched BPMs: fade out outgoing (0..0.5),
+                        // then fade in incoming from Beat 1 (0.5..1.0) — zero tempo clash!
+                        if t < 0.5 {
+                            let (fl, fr) = self.groove_decks[xf.from_slot].render_frame();
+                            let g_out = ((t * 2.0) * std::f32::consts::FRAC_PI_2).cos();
+                            (fl * g_out, fr * g_out)
+                        } else {
+                            if !xf.dip_to_started {
+                                xf.dip_to_started = true;
+                                self.beat_phase = 0.0;
+                                self.bar_count = 0;
+                                self.last_beat_index = 255;
+                            }
+                            let (tl, tr) = self.groove_decks[xf.to_slot].render_frame();
+                            let g_in = (((t - 0.5) * 2.0) * std::f32::consts::FRAC_PI_2).sin();
+                            (tl * g_in, tr * g_in)
+                        }
+                    } else {
+                        let (fl, fr) = self.groove_decks[xf.from_slot].render_frame();
+                        let (tl, tr) = self.groove_decks[xf.to_slot].render_frame();
+                        let angle = t * std::f32::consts::FRAC_PI_2;
+                        let g_out = angle.cos();
+                        let g_in = angle.sin();
+                        (fl * g_out + tl * g_in, fr * g_out + tr * g_in)
+                    };
                     xf.elapsed_frames += 1;
                     self.slot_crossfade = if xf.elapsed_frames >= xf.total_frames {
                         None
                     } else {
                         Some(xf)
                     };
-                    (fl * g_out + tl * g_in, fr * g_out + tr * g_in)
+                    mixed
                 } else {
                     self.active_groove_mut().render_frame()
                 };

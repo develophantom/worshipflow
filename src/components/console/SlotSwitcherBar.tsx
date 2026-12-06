@@ -27,6 +27,8 @@ export function SlotSwitcherBar() {
     setSlotSwitchMode,
     slotCrossfadeSecs,
     setSlotCrossfadeSecs,
+    slotBpmSync,
+    handleToggleSlotBpmSync,
     handlePickSlot,
     handleSwitchSlot,
     handleToggleSlot,
@@ -109,8 +111,30 @@ export function SlotSwitcherBar() {
 
       <div className="bg-border mx-0.5 h-6 w-px shrink-0" />
 
-      {/* Transition mode selector (Bar / Now / Fade) */}
+      {/* Transition mode selector (Bar / Now / Fade + BPM Sync) */}
       <div className="flex shrink-0 items-center gap-1">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={() => void handleToggleSlotBpmSync()}
+              className={cn(
+                "rounded-md border px-2 py-1 font-mono text-[10px] font-medium transition-colors",
+                slotBpmSync
+                  ? "border-primary/50 bg-primary/15 text-primary"
+                  : "border-border/70 bg-well text-muted-foreground hover:text-foreground",
+              )}
+            >
+              Sync
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {slotBpmSync
+              ? "BPM Sync ON — matches both slots to the same BPM & beat phase (click to turn off)"
+              : "BPM Sync OFF — each slot plays at its own BPM (Fade uses clean dip-fade)"}
+          </TooltipContent>
+        </Tooltip>
+
         <div className="bg-well flex items-center rounded-lg p-0.5">
           {SWITCH_MODES.map(({ id, label, hint }) => {
             const selected = slotSwitchMode === id;

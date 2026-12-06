@@ -6,6 +6,7 @@ use std::sync::Arc;
 // per-chunk stretch ratio jitter that caused subtle pitch/tempo warble.
 const CHUNK_OUT_FRAMES: usize = 512;
 const MAX_IN_FRAMES: usize = 1536;
+const MAX_PREROLL_FRAMES: usize = 8192;
 const LOOP_XFADE_MS: f64 = 20.0;
 const MODE_XFADE_MS: f32 = 12.0;
 
@@ -42,6 +43,8 @@ pub struct Deck {
     // Pre-allocated scratch buffers (interleaved stereo: 2 * frames)
     in_buf: Vec<f32>,
     out_buf: Vec<f32>,
+    preroll_buf: Vec<f32>,
+    flush_out_buf: Vec<f32>,
     out_read_frame: usize,
     out_valid_frames: usize,
     in_frac_acc: f64,
@@ -51,6 +54,8 @@ pub struct Deck {
     chunk_playhead_start: f64,
     chunk_playhead_step: f64,
     chunk_wrap_out_frame: Option<usize>,
+    /// True when pre-cued cleanly at `loop_anchor_sec()` and ready for zero-spike instant playback.
+    cued_at_loop_start: bool,
 }
 
 impl Deck {
@@ -77,6 +82,8 @@ impl Deck {
             last_out: (0.0, 0.0),
             in_buf: vec![0.0; MAX_IN_FRAMES * 2],
             out_buf: vec![0.0; CHUNK_OUT_FRAMES * 2],
+            preroll_buf: vec![0.0; MAX_PREROLL_FRAMES * 2],
+            flush_out_buf: vec![0.0; CHUNK_OUT_FRAMES * 2],
             out_read_frame: 0,
             out_valid_frames: 0,
             in_frac_acc: 0.0,
@@ -84,6 +91,7 @@ impl Deck {
             chunk_playhead_start: 0.0,
             chunk_playhead_step: 0.0,
             chunk_wrap_out_frame: None,
+            cued_at_loop_start: false,
         }
     }
 
@@ -127,11 +135,17 @@ impl Deck {
             self.out_valid_frames = 0;
             self.in_frac_acc = 0.0;
             self.chunk_wrap_out_frame = None;
+            self.cued_at_loop_start = false;
             self.mode_xfade_remaining = self.mode_xfade_total;
             if want {
+                // Keep audible playhead continuous when entering stretch mode
+                self.source_pos = self.playhead_frames;
                 self.stretch.reset();
                 self.apply_stretch_params();
                 self.prime_preroll();
+            } else {
+                // Keep audible playhead continuous when returning to bypass mode
+                self.source_pos = self.playhead_frames;
             }
         }
     }
@@ -150,6 +164,7 @@ impl Deck {
         self.chunk_playhead_start = 0.0;
         self.chunk_playhead_step = 0.0;
         self.chunk_wrap_out_frame = None;
+        self.cued_at_loop_start = false;
         self.mode_xfade_remaining = 0;
         self.last_out = (0.0, 0.0);
         self.using_stretch = self.needs_stretch();
@@ -182,8 +197,12 @@ impl Deck {
     }
 
     pub fn set_tempo_ratio(&mut self, ratio: f32) {
-        self.tempo_ratio = ratio.clamp(0.25, 2.5);
-        self.update_stretch_mode();
+        let clamped = ratio.clamp(0.25, 2.5);
+        if (clamped - self.tempo_ratio).abs() > 1e-5 {
+            self.tempo_ratio = clamped;
+            self.cued_at_loop_start = false;
+            self.update_stretch_mode();
+        }
     }
 
     pub fn set_pitch_semitones(&mut self, semitones: f32) {
@@ -206,6 +225,7 @@ impl Deck {
 
     pub fn set_loop(&mut self, region: LoopRegion) {
         self.loop_region = region;
+        self.cued_at_loop_start = false;
     }
 
     /// Returns the bar-grid anchor in source clip seconds: `loop_region.a_sec`
@@ -247,12 +267,31 @@ impl Deck {
         std::mem::replace(&mut self.loop_wrapped, false)
     }
 
+    /// True if this standby deck is already pre-cued & pre-warmed at `loop_anchor_sec()`.
+    #[inline]
+    pub fn is_cued_at_loop_start(&self) -> bool {
+        self.cued_at_loop_start
+    }
+
     pub fn seek_sec(&mut self, sec: f64) {
+        self.seek_internal(sec, true, false);
+    }
+
+    /// Pre-cues a standby deck at `sec` without fading from stale `last_out`, and
+    /// pre-fills the first stretched output chunk so switching on a downbeat incurs
+    /// zero FFT spike, zero silence, and zero latency.
+    pub fn cue_sec_silent(&mut self, sec: f64, at_loop_start: bool) {
+        self.seek_internal(sec, false, true);
+        self.cued_at_loop_start = at_loop_start;
+    }
+
+    fn seek_internal(&mut self, sec: f64, xfade_from_last: bool, prefill_chunk: bool) {
         let Some(clip) = &self.clip else {
             self.source_pos = 0.0;
             self.playhead_frames = 0.0;
             self.loop_wrapped = false;
             self.chunk_wrap_out_frame = None;
+            self.cued_at_loop_start = false;
             return;
         };
         let clip_sr = clip.sample_rate.max(8000) as f64;
@@ -267,39 +306,102 @@ impl Deck {
         self.chunk_playhead_start = frame;
         self.chunk_playhead_step = 0.0;
         self.chunk_wrap_out_frame = None;
-        if self.last_out.0.abs().max(self.last_out.1.abs()) > 1e-4 {
+        self.cued_at_loop_start = false;
+        if xfade_from_last && self.last_out.0.abs().max(self.last_out.1.abs()) > 1e-4 {
             self.mode_xfade_remaining = (self.mode_xfade_total / 2).max(1);
+        } else {
+            self.last_out = (0.0, 0.0);
+            self.mode_xfade_remaining = 0;
         }
         if self.using_stretch {
             self.stretch.reset();
             self.apply_stretch_params();
             self.prime_preroll();
+            if prefill_chunk {
+                self.refill_chunk();
+                self.playhead_frames = frame;
+            }
         }
     }
 
-    /// Pre-rolls Signalsmith Stretch at the current cursor (resampled to hardware rate).
+    /// Pre-rolls Signalsmith Stretch with preceding audio leading up to `self.source_pos`
+    /// and flushes `output_latency()` frames so the very next `process()` call outputs
+    /// full-level audio aligned directly to `self.playhead_frames` with zero silence
+    /// and zero latency skew against unstretched decks or the master beat clock.
     fn prime_preroll(&mut self) {
         let Some(clip) = self.clip.as_ref() else {
             return;
         };
-        if clip.is_empty() {
+        let clip_len = clip.len();
+        if clip_len == 0 {
             return;
         }
-        let latency = self.stretch.input_latency().min(MAX_IN_FRAMES);
-        if latency == 0 {
-            return;
-        }
-        let step = clip.sample_rate.max(8000) as f64 / self.sample_rate as f64;
-        let mut pos = self.source_pos;
-        let max_pos = clip.len().saturating_sub(1) as f64;
-        for i in 0..latency {
-            let (l, r) = read_cubic(clip, pos.min(max_pos));
-            self.in_buf[i * 2] = l;
-            self.in_buf[i * 2 + 1] = r;
-            pos += step;
+        let clip_sr = clip.sample_rate.max(8000) as f64;
+        let step = clip_sr / self.sample_rate as f64;
+        let (loop_active, loop_a, loop_b) = self.effective_loop_bounds(clip_len, clip_sr);
+        let loop_len = (loop_b - loop_a).max(1.0);
+        let xfade_frames = ((LOOP_XFADE_MS * 0.001) * clip_sr)
+            .round()
+            .min(((loop_b - loop_a) * 0.4).max(1.0));
+
+        // 1. Feed preceding pre-roll audio ending right at `target_pos` into `stretch.seek()`
+        let target_pos = self.source_pos;
+        let pre_frames = (self.stretch.input_latency() + self.stretch.output_latency())
+            .max(512)
+            .min(MAX_PREROLL_FRAMES);
+
+        for i in 0..pre_frames {
+            let frames_back = (pre_frames - i) as f64;
+            let raw_pos = target_pos - frames_back * step;
+            let (l, r) = if loop_active && loop_len > 1.0 {
+                let wrapped = loop_a + (raw_pos - loop_a).rem_euclid(loop_len);
+                sample_with_loop_crossfade(clip, wrapped, true, loop_a, loop_b, xfade_frames)
+            } else if raw_pos >= 0.0 && raw_pos < clip_len as f64 {
+                read_cubic(clip, raw_pos)
+            } else {
+                (0.0, 0.0)
+            };
+            self.preroll_buf[i * 2] = l;
+            self.preroll_buf[i * 2 + 1] = r;
         }
         self.stretch
-            .seek(&self.in_buf[..latency * 2], self.tempo_ratio as f64);
+            .seek(&self.preroll_buf[..pre_frames * 2], self.tempo_ratio as f64);
+
+        // 2. Flush `output_latency()` output frames so the next output frame is `clip[target_pos]`
+        //    at full level with 0 ms startup silence and 0 ms latency relative to bypass mode.
+        let mut remaining_out = self.stretch.output_latency();
+        let mut in_acc = 0.0f64;
+        let mut pos = target_pos;
+        while remaining_out > 0 {
+            let out_n = remaining_out.min(CHUNK_OUT_FRAMES);
+            let desired_in = out_n as f64 * self.tempo_ratio as f64 + in_acc;
+            let in_n = (desired_in.floor() as usize).clamp(1, MAX_IN_FRAMES);
+            in_acc = desired_in - in_n as f64;
+
+            for i in 0..in_n {
+                let (l, r) = sample_with_loop_crossfade(
+                    clip,
+                    pos,
+                    loop_active,
+                    loop_a,
+                    loop_b,
+                    xfade_frames,
+                );
+                self.in_buf[i * 2] = l;
+                self.in_buf[i * 2 + 1] = r;
+                let (next_pos, _) =
+                    advance_and_wrap(pos, step, clip_len, loop_active, loop_a, loop_b);
+                pos = next_pos;
+            }
+            self.stretch.process(
+                &self.in_buf[..in_n * 2],
+                &mut self.flush_out_buf[..out_n * 2],
+            );
+            remaining_out -= out_n;
+        }
+        self.source_pos = pos;
+        self.in_frac_acc = in_acc;
+        self.playhead_frames = target_pos.min(clip_len as f64);
     }
 
     /// Renders a single stereo output frame `(left, right)` at hardware sample rate.
@@ -314,6 +416,7 @@ impl Deck {
             return (0.0, 0.0);
         }
         let clip_sr = clip.sample_rate.max(8000) as f64;
+        self.cued_at_loop_start = false;
 
         let (raw_l, raw_r) = if !self.using_stretch {
             let step = clip_sr / self.sample_rate as f64;
@@ -342,7 +445,6 @@ impl Deck {
         } else {
             if self.out_read_frame >= self.out_valid_frames {
                 self.refill_chunk();
-                self.playhead_frames = self.chunk_playhead_start.min(clip_len as f64);
             }
 
             if self.out_read_frame < self.out_valid_frames {
@@ -360,16 +462,8 @@ impl Deck {
                     loop_b,
                 );
                 self.playhead_frames = next_ph.min(clip_len as f64);
-
-                if self.chunk_wrap_out_frame == Some(self.out_read_frame) {
+                if ph_wrapped {
                     self.loop_wrapped = true;
-                    self.chunk_wrap_out_frame = None;
-                    if loop_active && !ph_wrapped && self.playhead_frames > loop_a + self.chunk_playhead_step * 4.0 {
-                        self.playhead_frames = loop_a;
-                    }
-                } else if ph_wrapped && self.chunk_wrap_out_frame.is_some() {
-                    self.loop_wrapped = true;
-                    self.chunk_wrap_out_frame = None;
                 }
 
                 self.out_read_frame += 1;
@@ -475,7 +569,7 @@ impl Deck {
         if self.loop_region.enabled || self.auto_loop_full {
             return false;
         }
-        self.source_pos >= clip.len() as f64
+        self.playhead_frames >= clip.len() as f64
     }
 }
 

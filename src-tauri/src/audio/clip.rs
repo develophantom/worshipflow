@@ -146,7 +146,7 @@ pub fn load_audio_clip(path: &Path, _target_sample_rate: u32) -> Result<AudioCli
     // with zero offline resampling stall and half the peak RAM.
     let final_rate = src_rate;
 
-    let base_bpm = estimate_bpm(&left, &right, final_rate);
+    let detected_bpm = estimate_bpm(&left, &right, final_rate);
     let (base_key_midi, is_minor) = estimate_key(&left, &right, final_rate);
 
     let title = path
@@ -154,6 +154,10 @@ pub fn load_audio_clip(path: &Path, _target_sample_rate: u32) -> Result<AudioCli
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled Track")
         .to_string();
+
+    // If the filename explicitly declares a BPM tag (e.g. "WORSHIP 114BPM" or "loop__90bpm_"),
+    // prefer that exact authored BPM so quantized switching & sync stay dead-on.
+    let base_bpm = parse_bpm_from_title(&title).unwrap_or(detected_bpm);
 
     Ok(AudioClip {
         sample_rate: final_rate,
@@ -263,8 +267,54 @@ pub fn estimate_bpm(left: &[f32], right: &[f32], sample_rate: u32) -> f32 {
         }
     }
 
-    let bpm = 60.0 * env_rate / best_lag as f32;
+    // Sub-hop parabolic interpolation around `best_lag` removes +/-1 BPM quantization error
+    let refined_lag = if best_lag > min_lag && best_lag < max_lag {
+        let y_prev = corr_by_lag[best_lag - 1] as f64;
+        let y_curr = corr_by_lag[best_lag] as f64;
+        let y_next = corr_by_lag[best_lag + 1] as f64;
+        let denom = y_prev - 2.0 * y_curr + y_next;
+        if denom.abs() > 1e-9 {
+            let delta = (0.5 * (y_prev - y_next) / denom).clamp(-0.5, 0.5);
+            best_lag as f64 + delta
+        } else {
+            best_lag as f64
+        }
+    } else {
+        best_lag as f64
+    };
+
+    let bpm = (60.0 * env_rate as f64 / refined_lag) as f32;
     bpm.round()
+}
+
+/// Extracts an explicit authored BPM from filenames like `"WORSHIP 114BPM (1)"`
+/// or `"Afro_Reggae_Groove_loop__90bpm_"`.
+pub fn parse_bpm_from_title(title: &str) -> Option<f32> {
+    let lower = title.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"bpm" {
+            // Walk backwards past optional spaces/separators to read preceding digits
+            let mut end = i;
+            while end > 0 && matches!(bytes[end - 1], b' ' | b'_' | b'-') {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < end {
+                if let Ok(val) = lower[start..end].parse::<u32>() {
+                    if (40..=220).contains(&val) {
+                        return Some(val as f32);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Estimates musical key (root MIDI 48..=59, is_minor) via pitch-class energy

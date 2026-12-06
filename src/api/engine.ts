@@ -232,6 +232,8 @@ export const engineApi = {
   switchGrooveSlot: (slot: 0 | 1, mode: SlotSwitchMode, crossfadeSecs?: number) =>
     invoke<void>("switch_groove_slot", { slot, mode, crossfadeSecs }),
 
+  setSlotBpmSync: (sync: boolean) => invoke<void>("set_slot_bpm_sync", { sync }),
+
   clearGrooveSlot: (slot: 0 | 1) => invoke<void>("clear_groove_slot", { slot }),
 
   clearLayerClip: (layer: LayerId) => invoke<void>("clear_layer_clip", { layer }),

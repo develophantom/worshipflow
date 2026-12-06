@@ -405,6 +405,11 @@ pub fn switch_groove_slot(
 }
 
 #[tauri::command]
+pub fn set_slot_bpm_sync(state: State<'_, AppState>, sync: bool) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::SetSlotBpmSync(sync))
+}
+
+#[tauri::command]
 pub fn clear_groove_slot(state: State<'_, AppState>, slot: u8) -> Result<(), String> {
     let idx = (slot as usize).min(1);
     if let Ok(mut slots) = state.loaded_groove_slots.lock() {
