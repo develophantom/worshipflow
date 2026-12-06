@@ -1,0 +1,7 @@
+ the bars don't fall on top of the start
+
+ loops list in the connection sidebar
+
+ dragg to play
+
+ midi -> to be add to create your own loops

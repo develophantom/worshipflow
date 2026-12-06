@@ -1,0 +1,185 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ───────────────────────────────────────────────────────────────
+   WorshipFlow console design tokens.
+
+   Colours are stored as bare HSL channels so Tailwind can apply
+   opacity modifiers (`bg-primary/15`) without color-mix(), which
+   the macOS 12 WKWebView (Safari 15.6) does not support.
+
+   The --paint-* variables below are complete colour strings read
+   by the waveform canvas, which cannot use bare channel triples.
+   ─────────────────────────────────────────────────────────────── */
+:root {
+  --radius: 0.75rem;
+
+  /* Chassis */
+  --background: 240 4% 7%;
+  --foreground: 0 0% 93%;
+
+  /* Panels */
+  --card: 240 5% 11%;
+  --card-foreground: 0 0% 93%;
+  --popover: 240 4% 14%;
+  --popover-foreground: 0 0% 93%;
+
+  /* Controls */
+  --primary: 232 83% 65%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 240 4% 16%;
+  --secondary-foreground: 0 0% 90%;
+  --muted: 240 4% 15%;
+  --muted-foreground: 0 0% 56%;
+  --accent: 240 4% 19%;
+  --accent-foreground: 0 0% 95%;
+  --destructive: 358 75% 59%;
+  --destructive-foreground: 0 0% 98%;
+
+  --border: 240 4% 19%;
+  --input: 240 4% 22%;
+  --ring: 232 83% 65%;
+
+  /* Console semantics */
+  --console-void: 240 6% 5%;
+  --console-rail: 240 5% 9%;
+  --console-panel: 240 5% 11%;
+  --console-well: 240 5% 7%;
+  --console-knob: 240 4% 15%;
+  --console-etch: 240 4% 22%;
+
+  --transport-face: 0 0% 96%;
+  --transport-ink: 0 0% 12%;
+
+  --wave: 48 55% 78%;
+  --wave-dim: 45 20% 48%;
+  --playhead: 358 75% 59%;
+  --online: 143 50% 50%;
+  --warn: 38 73% 56%;
+
+  /* Canvas paint colours (complete values, not channel triples) */
+  --paint-wave: hsl(48 55% 78%);
+  --paint-wave-dim: hsl(45 20% 48%);
+  --paint-etch: hsl(240 4% 22%);
+  --paint-muted: hsl(0 0% 56%);
+  --paint-playhead: hsl(358 75% 59%);
+  --paint-primary: hsl(232 83% 65%);
+
+  color-scheme: dark;
+}
+
+/* The console is dark by design; .light flips it to a light chassis. */
+.light {
+  --background: 0 0% 97%;
+  --foreground: 0 0% 12%;
+
+  --card: 0 0% 100%;
+  --card-foreground: 0 0% 12%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 0 0% 12%;
+
+  --secondary: 0 0% 93%;
+  --secondary-foreground: 0 0% 20%;
+  --muted: 0 0% 94%;
+  --muted-foreground: 0 0% 42%;
+  --accent: 0 0% 90%;
+  --accent-foreground: 0 0% 12%;
+
+  --border: 0 0% 86%;
+  --input: 0 0% 83%;
+
+  --console-void: 0 0% 92%;
+  --console-rail: 0 0% 96%;
+  --console-panel: 0 0% 100%;
+  --console-well: 0 0% 91%;
+  --console-knob: 0 0% 87%;
+  --console-etch: 0 0% 82%;
+
+  --transport-face: 0 0% 20%;
+  --transport-ink: 0 0% 98%;
+
+  --wave: 45 45% 42%;
+  --wave-dim: 45 22% 68%;
+
+  --paint-wave: hsl(45 45% 42%);
+  --paint-wave-dim: hsl(45 22% 68%);
+  --paint-etch: hsl(0 0% 82%);
+  --paint-muted: hsl(0 0% 42%);
+
+  color-scheme: light;
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    @apply bg-void text-foreground font-sans;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow: hidden;
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: hsl(var(--console-knob));
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: hsl(var(--muted-foreground));
+  }
+}
+
+@layer utilities {
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Engraved panel label — the tiny uppercase caption on hardware */
+  .etch-label {
+    @apply text-[9px] font-medium uppercase tracking-[0.18em] text-muted-foreground;
+  }
+
+  .panel-inset {
+    box-shadow:
+      inset 0 1px 0 0 rgba(255, 255, 255, 0.04),
+      0 1px 2px 0 rgba(0, 0, 0, 0.3);
+  }
+
+  .knob-shadow {
+    box-shadow:
+      inset 0 1px 1px 0 rgba(255, 255, 255, 0.08),
+      inset 0 -2px 4px 0 rgba(0, 0, 0, 0.35),
+      0 2px 6px 0 rgba(0, 0, 0, 0.4);
+  }
+
+  /* The light chassis needs softer inner shadows than the dark console. */
+  .light .panel-inset {
+    box-shadow:
+      inset 0 1px 2px 0 rgba(0, 0, 0, 0.1),
+      0 1px 1px 0 rgba(0, 0, 0, 0.05);
+  }
+
+  .light .knob-shadow {
+    box-shadow:
+      inset 0 1px 1px 0 rgba(255, 255, 255, 0.7),
+      inset 0 -2px 4px 0 rgba(0, 0, 0, 0.1),
+      0 1px 3px 0 rgba(0, 0, 0, 0.12);
+  }
+}
