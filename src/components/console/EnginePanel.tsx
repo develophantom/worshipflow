@@ -9,6 +9,8 @@ import {
 } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { TEMPO_TAPS_PER_BAR } from "@/lib/tapTempo";
+import { cn } from "@/lib/utils";
 import { useConsole } from "@/state/console";
 
 export function EnginePanel() {
@@ -18,7 +20,9 @@ export function EnginePanel() {
     handleSetTargetBpm,
     handleResetTempo,
     handleSetBaseBpm,
-    handleTapBpm,
+    handleTapTempo,
+    tempoTapCount,
+    tempoTargetBpm,
     countInBars,
     metroEnabled,
     metroVol,
@@ -26,6 +30,7 @@ export function EnginePanel() {
     baseBpm,
     computedLiveBpm,
   } = useConsole();
+  const tempoLocked = tempoTargetBpm !== null;
 
   return (
     <div className="bg-panel flex w-[238px] shrink-0 flex-col gap-2 rounded-xl border border-border/60 p-2.5">
@@ -39,7 +44,7 @@ export function EnginePanel() {
             variant="ghost"
             size="xs"
             className="h-5 px-1.5 text-[10px]"
-            disabled={Math.abs(tempoPercent - 100) < 0.05}
+            disabled={!tempoLocked && Math.abs(tempoPercent - 100) < 0.05}
             onClick={handleResetTempo}
           >
             Reset
@@ -49,7 +54,7 @@ export function EnginePanel() {
           min={50}
           max={150}
           step={0.5}
-          value={[tempoPercent]}
+          value={[Math.min(150, Math.max(50, tempoPercent))]}
           onValueChange={([v]) => handleSetTempoPercent(v)}
           aria-label="Playback speed percent"
         />
@@ -69,8 +74,8 @@ export function EnginePanel() {
         <Input
           type="number"
           className="h-6 flex-1 px-1.5 text-center font-mono tabular text-[11px]"
-          min={Math.round(baseBpm * 0.5)}
-          max={Math.round(baseBpm * 1.5)}
+          min={tempoLocked ? 40 : Math.round(baseBpm * 0.5)}
+          max={tempoLocked ? 220 : Math.round(baseBpm * 1.5)}
           value={computedLiveBpm}
           onChange={(e) => {
             const v = Number(e.target.value);
@@ -88,16 +93,36 @@ export function EnginePanel() {
         >
           +1
         </Button>
-        <Button
-          variant="secondary"
-          size="xs"
-          className="h-6 px-1.5 text-[10px]"
-          onClick={handleTapBpm}
-          title="Tap repeatedly to calibrate original BPM"
-        >
-          Tap
-        </Button>
       </div>
+
+      <Button
+        variant="secondary"
+        size="sm"
+        className="flex w-full justify-between"
+        aria-keyshortcuts="T"
+        title="Tap four beats to set the tempo and resume a paused loop. Shortcut: T."
+        onKeyDown={(event) => {
+          if (event.repeat && (event.key === "Enter" || event.code === "Space")) {
+            event.preventDefault();
+          }
+        }}
+        onPointerDown={(event) => {
+          if (event.isPrimary && event.button === 0) void handleTapTempo(event.timeStamp);
+        }}
+        onClick={(event) => {
+          if (event.detail === 0) void handleTapTempo(event.timeStamp);
+        }}
+      >
+        <span>Tap 1 bar</span>
+        <span className="ml-auto flex gap-1" aria-hidden="true">
+          {Array.from({ length: TEMPO_TAPS_PER_BAR }, (_, beat) => (
+            <span key={beat} className={cn(
+              "h-2 w-2 rounded-sm bg-muted-foreground/35",
+              beat < tempoTapCount && "bg-primary",
+            )} />
+          ))}
+        </span>
+      </Button>
 
       {/* Original BPM calibration (half / double time) */}
       <div className="flex items-center justify-between gap-1">
@@ -154,9 +179,15 @@ export function EnginePanel() {
       </Row>
 
       <div className="bg-well mt-auto flex items-center justify-between rounded-md px-2 py-1">
-        <span className="etch-label">Live BPM</span>
-        <span className="font-mono tabular text-[11px]">
-          {Math.abs(tempoPercent - 100) < 0.05
+        <span className="etch-label">
+          {tempoLocked ? "Tap tempo" : "Live BPM"}
+        </span>
+        <span className="font-mono tabular text-[11px]" aria-live="polite">
+          {tempoLocked
+            ? tempoTargetBpm === computedLiveBpm
+              ? computedLiveBpm
+              : `${computedLiveBpm} (set ${tempoTargetBpm})`
+            : Math.abs(tempoPercent - 100) < 0.05
             ? `${computedLiveBpm}`
             : `${baseBpm}→${computedLiveBpm}`}
           <span className="ml-1 text-[9px] text-muted-foreground">BPM</span>

@@ -257,6 +257,29 @@ pub fn set_tempo(state: State<'_, AppState>, ratio: f32) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn reset_untapped_tempo(state: State<'_, AppState>) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::ResetUntappedTempo)
+}
+
+#[tauri::command]
+pub fn set_tempo_target_bpm(
+    state: State<'_, AppState>,
+    bpm: f32,
+    play_if_paused: Option<bool>,
+) -> Result<(), String> {
+    if !bpm.is_finite() || !(40.0..=220.0).contains(&bpm) {
+        return Err("Tap tempo must be between 40 and 220 BPM".into());
+    }
+    push_cmd(
+        &state,
+        EngineCmd::SetTempoTargetBpm {
+            bpm,
+            play_if_paused: play_if_paused.unwrap_or(false),
+        },
+    )
+}
+
+#[tauri::command]
 pub fn set_base_bpm(state: State<'_, AppState>, bpm: f32) -> Result<(), String> {
     push_cmd(&state, EngineCmd::SetBaseBpm(bpm.clamp(40.0, 220.0)))
 }

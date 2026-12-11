@@ -38,6 +38,8 @@ export interface Telemetry {
   position_sec: number;
   duration_sec: number;
   live_bpm: number;
+  tempo_ratio: number;
+  tempo_target_bpm: number | null;
   beat_index: number;
   bar_count: number;
   layer_peaks: [number, number, number];
@@ -170,6 +172,9 @@ export const engineApi = {
   seek: (seconds: number) => invoke<void>("seek", { seconds }),
   setMasterVolume: (volume: number) => invoke<void>("set_master_volume", { volume }),
   setTempo: (percent: number) => invoke<void>("set_tempo", { ratio: percent / 100 }),
+  resetUntappedTempo: () => invoke<void>("reset_untapped_tempo"),
+  setTempoTargetBpm: (bpm: number, playIfPaused = false) =>
+    invoke<void>("set_tempo_target_bpm", { bpm, playIfPaused }),
   setBaseBpm: (bpm: number) => invoke<void>("set_base_bpm", { bpm }),
   setPitch: (semitones: number) => invoke<void>("set_pitch", { semitones }),
   setPreserveFormants: (preserve: boolean) =>

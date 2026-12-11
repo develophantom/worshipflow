@@ -28,6 +28,7 @@ export function SlotSwitcherBar() {
     slotCrossfadeSecs,
     setSlotCrossfadeSecs,
     slotBpmSync,
+    tempoTargetBpm,
     handleToggleSlotBpmSync,
     handlePickSlot,
     handleSwitchSlot,
@@ -120,16 +121,18 @@ export function SlotSwitcherBar() {
               onClick={() => void handleToggleSlotBpmSync()}
               className={cn(
                 "rounded-md border px-2 py-1 font-mono text-[10px] font-medium transition-colors",
-                slotBpmSync
+                slotBpmSync || tempoTargetBpm !== null
                   ? "border-primary/50 bg-primary/15 text-primary"
                   : "border-border/70 bg-well text-muted-foreground hover:text-foreground",
               )}
             >
-              Sync
+              {tempoTargetBpm !== null ? "Tap sync" : "Sync"}
             </button>
           </TooltipTrigger>
           <TooltipContent>
-            {slotBpmSync
+            {tempoTargetBpm !== null
+              ? `Tap tempo syncs both slots. After reset, slot sync is ${slotBpmSync ? "on" : "off"}.`
+              : slotBpmSync
               ? "BPM Sync ON — matches both slots to the same BPM & beat phase (click to turn off)"
               : "BPM Sync OFF — each slot plays at its own BPM (Fade uses clean dip-fade)"}
           </TooltipContent>

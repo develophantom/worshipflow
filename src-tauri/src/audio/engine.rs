@@ -152,6 +152,7 @@ pub struct RealtimeDsp {
     // Master clock & tempo/pitch state
     groove_base_bpms: [Option<f32>; 2],
     tempo_ratio: f32,
+    tempo_target_bpm: Option<f32>,
     pitch_semitones: f32,
     groove_follow_key: bool,
     beat_phase: f64, // 0.0..4.0 (4/4 bar)
@@ -193,6 +194,7 @@ impl RealtimeDsp {
             master_volume: SmoothedParam::new(0.90),
             groove_base_bpms: [None, None],
             tempo_ratio: 1.0,
+            tempo_target_bpm: None,
             pitch_semitones: 0.0,
             groove_follow_key: true,
             beat_phase: 0.0,
@@ -247,6 +249,24 @@ impl RealtimeDsp {
 
     #[inline]
     pub fn live_bpm(&self) -> f32 {
+        if let Some(target) = self.tempo_target_bpm {
+            // Find a shared tempo every loaded deck can play within its stretch limits.
+            let mut min = 40.0_f32;
+            let mut max = 220.0_f32;
+            for (idx, deck) in self.groove_decks.iter().enumerate() {
+                if deck.has_clip() {
+                    let base = self.slot_base_bpm(idx);
+                    min = min.max(base * 0.25);
+                    max = max.min(base * 2.0);
+                }
+            }
+            if self.percussion_deck.has_clip() {
+                let base = self.percussion_deck.base_bpm().clamp(40.0, 220.0);
+                min = min.max(base * 0.25);
+                max = max.min(base * 2.0);
+            }
+            return target.clamp(min, max);
+        }
         (self.effective_base_bpm() * self.tempo_ratio).clamp(30.0, 240.0)
     }
 
@@ -314,7 +334,9 @@ impl RealtimeDsp {
         let active = self.active_groove_slot;
 
         for idx in 0..2 {
-            let ratio = if idx == active || !self.slot_bpm_sync {
+            let ratio = if self.tempo_target_bpm.is_some() {
+                master_bpm / self.slot_base_bpm(idx)
+            } else if idx == active || !self.slot_bpm_sync {
                 self.tempo_ratio
             } else {
                 // Keep standby slot tempo-locked to the active slot's live BPM so switching
@@ -328,7 +350,11 @@ impl RealtimeDsp {
 
         // Lock Layer 2 Percussion loop to the Master Live BPM without changing drum pitch
         let perc_base = self.percussion_deck.base_bpm().clamp(40.0, 220.0);
-        let perc_ratio = (master_bpm / perc_base).clamp(0.4, 2.2);
+        let perc_ratio = if self.tempo_target_bpm.is_some() {
+            master_bpm / perc_base
+        } else {
+            (master_bpm / perc_base).clamp(0.4, 2.2)
+        };
         self.percussion_deck.set_tempo_ratio(perc_ratio);
         self.percussion_deck.set_pitch_semitones(0.0);
     }
@@ -362,7 +388,8 @@ impl RealtimeDsp {
 
         // When BPM Sync is ON, adjust master tempo_ratio so live_bpm stays locked continuously
         // across the switch (e.g. 90 BPM -> 114 BPM stays at 90 BPM without a tempo jump!).
-        if self.slot_bpm_sync && self.groove_decks[prev_slot].has_clip() {
+        let lock_slots = self.slot_bpm_sync || self.tempo_target_bpm.is_some();
+        if self.tempo_target_bpm.is_none() && lock_slots && self.groove_decks[prev_slot].has_clip() {
             self.tempo_ratio = (prev_live_bpm / target_base_bpm).clamp(0.4, 2.0);
         }
 
@@ -371,11 +398,11 @@ impl RealtimeDsp {
         self.sync_deck_rates();
 
         let anchor_sec = self.groove_decks[slot].loop_anchor_sec();
-        let bpm_mismatch = !self.slot_bpm_sync
+        let bpm_mismatch = !lock_slots
             && ((prev_base_bpm - target_base_bpm).abs() / prev_base_bpm.max(40.0)) > 0.03;
         let use_dip_fade = phase_match_crossfade && bpm_mismatch && crossfade_secs >= 0.05;
 
-        if phase_match_crossfade && self.slot_bpm_sync && self.is_playing {
+        if phase_match_crossfade && lock_slots && self.is_playing {
             // Beat-phase-locked crossfade: start incoming slot at the EXACT matching beat phase
             // of the outgoing slot so Beat 1/2/3/4 align dead-on during the entire blend!
             let beat_sec = 60.0 / target_base_bpm as f64;
@@ -421,25 +448,27 @@ impl RealtimeDsp {
         }
     }
 
+    fn start_playback(&mut self) {
+        if self.track_ended {
+            let start = self.active_groove().loop_anchor_sec();
+            self.active_groove_mut().seek_sec(start);
+            self.beat_phase = 0.0;
+            self.bar_count = 0;
+            self.last_beat_index = 255;
+            self.sync_percussion_to_groove();
+        } else if self.active_groove().has_clip() {
+            self.sync_clock_to_groove(true);
+        }
+        self.track_ended = false;
+        self.is_playing = true;
+        self.metronome.count_in_remaining_beats = 0;
+    }
+
     /// Processes a single UI command. Returns any retired `Arc<AudioClip>` so
     /// the caller can send it to the GC ring buffer instead of dropping it on the audio thread.
     pub fn apply_command(&mut self, cmd: EngineCmd) -> Option<Arc<AudioClip>> {
         match cmd {
-            EngineCmd::Play => {
-                if self.track_ended {
-                    let start = self.active_groove().loop_anchor_sec();
-                    self.active_groove_mut().seek_sec(start);
-                    self.beat_phase = 0.0;
-                    self.bar_count = 0;
-                    self.last_beat_index = 255;
-                    self.sync_percussion_to_groove();
-                } else if self.active_groove().has_clip() {
-                    self.sync_clock_to_groove(true);
-                }
-                self.track_ended = false;
-                self.is_playing = true;
-                self.metronome.count_in_remaining_beats = 0;
-            }
+            EngineCmd::Play => self.start_playback(),
             EngineCmd::Pause => {
                 self.is_playing = false;
                 self.metronome.count_in_remaining_beats = 0;
@@ -469,8 +498,33 @@ impl RealtimeDsp {
                     .set_target(vol.clamp(0.0, 1.5), 0.025, self.sample_rate);
             }
             EngineCmd::SetTempoRatio(ratio) => {
+                self.tempo_target_bpm = None;
                 self.tempo_ratio = ratio.clamp(0.25, 2.0);
                 self.sync_deck_rates();
+            }
+            EngineCmd::ResetUntappedTempo => {
+                self.tempo_ratio = 1.0;
+                if self.tempo_target_bpm.is_none() {
+                    self.sync_deck_rates();
+                }
+            }
+            EngineCmd::SetTempoTargetBpm { bpm, play_if_paused } => {
+                self.tempo_target_bpm = Some(bpm);
+                self.sync_deck_rates();
+                if let Some(pending) = &self.pending_slot_switch {
+                    let deck = &mut self.groove_decks[pending.target_slot];
+                    if self.slot_crossfade.is_none() && !deck.is_cued_at_loop_start() {
+                        deck.cue_sec_silent(deck.loop_anchor_sec(), true);
+                    }
+                }
+                if play_if_paused
+                    && !self.is_playing
+                    && self.metronome.count_in_remaining_beats == 0
+                    && (self.active_groove().has_clip()
+                        || (self.percussion_active && self.percussion_deck.has_clip()))
+                {
+                    self.start_playback();
+                }
             }
             EngineCmd::SetBaseBpm(bpm) => {
                 self.groove_base_bpms[self.active_groove_slot] = Some(bpm.clamp(40.0, 220.0));
@@ -594,7 +648,9 @@ impl RealtimeDsp {
                             // Pre-cue standby slot NOW (before the downbeat) so the downbeat
                             // switch does zero STFT reset work inside the audio callback!
                             self.sync_deck_rates();
-                            if !self.groove_decks[target].is_cued_at_loop_start() {
+                            if self.slot_crossfade.is_none()
+                                && !self.groove_decks[target].is_cued_at_loop_start()
+                            {
                                 let start = self.groove_decks[target].loop_anchor_sec();
                                 self.groove_decks[target].cue_sec_silent(start, true);
                             }
@@ -612,6 +668,9 @@ impl RealtimeDsp {
             }
             EngineCmd::SetSlotBpmSync(sync) => {
                 self.slot_bpm_sync = sync;
+                if self.tempo_target_bpm.is_some() {
+                    return None;
+                }
                 self.sync_deck_rates();
                 // Re-cue standby slot at new synced/native rate if loaded
                 let standby = 1 - self.active_groove_slot;
@@ -635,10 +694,14 @@ impl RealtimeDsp {
                 {
                     self.slot_crossfade = None;
                 }
-                return self.groove_decks[idx].set_clip(None);
+                let old = self.groove_decks[idx].set_clip(None);
+                if self.tempo_target_bpm.is_some() {
+                    self.sync_deck_rates();
+                }
+                return old;
             }
             EngineCmd::ClearClip { layer } => {
-                return match layer {
+                let old = match layer {
                     LayerId::Groove => {
                         let slot = self.active_groove_slot;
                         self.groove_base_bpms[slot] = None;
@@ -656,6 +719,10 @@ impl RealtimeDsp {
                         None
                     }
                 };
+                if self.tempo_target_bpm.is_some() {
+                    self.sync_deck_rates();
+                }
+                return old;
             }
             EngineCmd::SetLayerVolume {
                 layer,
@@ -1014,12 +1081,19 @@ impl RealtimeDsp {
     }
 
     pub fn snapshot_telemetry(&self) -> Telemetry {
+        let live_bpm = self.live_bpm();
         Telemetry {
             is_playing: self.is_playing,
             track_ended: self.track_ended,
             position_sec: self.active_groove().position_sec(),
             duration_sec: self.active_groove().duration_sec(),
-            live_bpm: self.live_bpm(),
+            live_bpm,
+            tempo_ratio: if self.tempo_target_bpm.is_some() {
+                live_bpm / self.effective_base_bpm()
+            } else {
+                self.tempo_ratio
+            },
+            tempo_target_bpm: self.tempo_target_bpm,
             beat_index: (self.beat_phase.floor() as u8) % 4,
             bar_count: self.bar_count,
             layer_peaks: [

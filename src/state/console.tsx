@@ -10,6 +10,7 @@ import {
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { computeBarLoopRegion } from "@/lib/bars";
+import { recordTempoTap, TEMPO_TAP_TIMEOUT_MS } from "@/lib/tapTempo";
 import {
   DraggedLoopPayload,
   DropTargetKind,
@@ -124,7 +125,9 @@ export const DEFAULT_TELEMETRY: Telemetry = {
   track_ended: false,
   position_sec: 0,
   duration_sec: 0,
-  live_bpm: 72,
+  live_bpm: 120,
+  tempo_ratio: 1,
+  tempo_target_bpm: null,
   beat_index: 0,
   bar_count: 0,
   layer_peaks: [0, 0, 0],
@@ -216,8 +219,15 @@ function useConsoleState() {
   const padEnabledRef = useRef(false);
 
   // Tempo / pitch / key
-  const [baseBpm, setBaseBpm] = useState(137);
-  const [tempoPercent, setTempoPercent] = useState(100);
+  const [baseBpm, setBaseBpm] = useState(120);
+  const [manualTempoPercent, setTempoPercent] = useState(100);
+  const tempoTargetBpm = telemetry.tempo_target_bpm;
+  const tempoPercent = tempoTargetBpm === null
+    ? manualTempoPercent
+    : telemetry.tempo_ratio * 100;
+  const [tempoTapCount, setTempoTapCount] = useState(0);
+  const tempoTapsRef = useRef<readonly number[]>([]);
+  const tempoTapTimerRef = useRef<number | undefined>(undefined);
   const [pitchSemitones, setPitchSemitones] = useState(0);
   const [grooveFollowKey, setGrooveFollowKey] = useState(true);
   const [preserveFormants, setPreserveFormants] = useState(true);
@@ -368,6 +378,7 @@ function useConsoleState() {
       if (fadeOutTimerRef.current !== null) {
         window.clearTimeout(fadeOutTimerRef.current);
       }
+      window.clearTimeout(tempoTapTimerRef.current);
     };
   }, []);
 
@@ -402,7 +413,9 @@ function useConsoleState() {
   );
 
   /* ── Derived ───────────────────────────────────────────────────────── */
-  const computedLiveBpm = Math.round(baseBpm * (tempoPercent / 100));
+  const computedLiveBpm = Math.round(tempoTargetBpm === null
+    ? baseBpm * (tempoPercent / 100)
+    : telemetry.live_bpm);
   const originalKeyLabel = formatKeyName(sourceKeyMidi, sourceIsMinor);
   const transposedKeyLabel = formatKeyName(
     sourceKeyMidi + Math.round(pitchSemitones),
@@ -430,7 +443,7 @@ function useConsoleState() {
           effectivePitch = 0;
           setTempoPercent(100);
           setPitchSemitones(0);
-          await engineApi.setTempo(100);
+          await engineApi.resetUntappedTempo();
           await engineApi.setPitch(0);
         }
 
@@ -564,7 +577,7 @@ function useConsoleState() {
             effectivePitch = 0;
             setTempoPercent(100);
             setPitchSemitones(0);
-            await engineApi.setTempo(100);
+            await engineApi.resetUntappedTempo();
             await engineApi.setPitch(0);
           }
 
@@ -751,11 +764,11 @@ function useConsoleState() {
     setSlotBpmSync(next);
     await engineApi.setSlotBpmSync(next);
     flashStatus(
-      next
-        ? "Slot BPM Sync ON — Slot 1 & Slot 2 stay locked to the same BPM"
-        : "Slot BPM Sync OFF — each slot plays at its own native BPM",
+      tempoTargetBpm === null
+        ? `Slot BPM Sync ${next ? "on" : "off"}`
+        : `Slot BPM Sync will be ${next ? "on" : "off"} after tap tempo reset`,
     );
-  }, [flashStatus]);
+  }, [flashStatus, tempoTargetBpm]);
 
   // Sync waveform, BPM, key & pad seamlessly the exact moment DSP flips active_groove_slot
   useEffect(() => {
@@ -765,7 +778,7 @@ function useConsoleState() {
     if (!slotState) return;
     setGrooveMeta(slotState.meta);
     setBaseBpm(slotState.baseBpm);
-    if (slotBpmSyncRef.current && slotState.baseBpm > 0 && liveBpmRef.current > 0) {
+    if (tempoTargetBpm === null && slotBpmSyncRef.current && slotState.baseBpm > 0 && liveBpmRef.current > 0) {
       const syncedPct = Math.round(
         Math.min(200, Math.max(40, (liveBpmRef.current / slotState.baseBpm) * 100)) * 10,
       ) / 10;
@@ -780,7 +793,7 @@ function useConsoleState() {
       slotState.meta.detected_key_midi + Math.round(pitchSemitones),
       slotState.meta.is_minor,
     );
-  }, [activeGrooveSlot, pitchSemitones, syncPadToKey]);
+  }, [activeGrooveSlot, pitchSemitones, syncPadToKey, tempoTargetBpm]);
 
   /* ── Queue ─────────────────────────────────────────────────────────── */
   const addPathsToQueue = useCallback(
@@ -1219,7 +1232,9 @@ function useConsoleState() {
           engineApi.setLayerMute("percussion", mutes[1]),
           engineApi.setLayerMute("pad", mutes[2]),
           engineApi.armLayerBarSync("percussion", wasPercActive),
-          engineApi.setTempo(tempoPercent),
+          tempoTargetBpm === null
+            ? engineApi.setTempo(tempoPercent)
+            : engineApi.setTempoTargetBpm(tempoTargetBpm),
           engineApi.setBaseBpm(baseBpm),
           engineApi.setPitch(pitchSemitones),
           engineApi.setPreserveFormants(preserveFormants),
@@ -1265,6 +1280,7 @@ function useConsoleState() {
       masterVol,
       mutes,
       tempoPercent,
+      tempoTargetBpm,
       baseBpm,
       pitchSemitones,
       preserveFormants,
@@ -1433,9 +1449,13 @@ function useConsoleState() {
   const handleSetTargetBpm = useCallback(
     async (targetBpm: number) => {
       if (!Number.isFinite(targetBpm) || baseBpm <= 0) return;
+      if (tempoTargetBpm !== null) {
+        await engineApi.setTempoTargetBpm(Math.max(40, Math.min(220, targetBpm)));
+        return;
+      }
       await handleSetTempoPercent((targetBpm / baseBpm) * 100);
     },
-    [baseBpm, handleSetTempoPercent],
+    [baseBpm, handleSetTempoPercent, tempoTargetBpm],
   );
 
   const handleSetBaseBpm = useCallback(async (bpm: number) => {
@@ -1452,7 +1472,7 @@ function useConsoleState() {
     await engineApi.setBaseBpm(clamped);
   }, []);
 
-  const handleTapBpm = useCallback(async () => {
+  const handleTapBaseBpm = useCallback(async () => {
     const now = performance.now();
     const recent = tapTimesRef.current.filter((t) => now - t < 2500);
     recent.push(now);
@@ -1463,12 +1483,39 @@ function useConsoleState() {
       const tapped = Math.round(60000 / (sum / (recent.length - 1)));
       if (tapped >= 40 && tapped <= 220) {
         await handleSetBaseBpm(tapped);
-        flashStatus(`Tap BPM locked to ${tapped} BPM`);
+        flashStatus(`Original tempo calibrated to ${tapped} BPM`);
       }
     }
   }, [handleSetBaseBpm, flashStatus]);
 
+  const handleTapTempo = useCallback(async (time: number) => {
+    const previous = tempoTapsRef.current;
+    const { taps, bpm } = recordTempoTap(previous, time);
+    if (taps === previous) return;
+    tempoTapsRef.current = taps;
+    setTempoTapCount(taps.length);
+    window.clearTimeout(tempoTapTimerRef.current);
+
+    if (bpm === null) {
+      tempoTapTimerRef.current = window.setTimeout(() => {
+        tempoTapsRef.current = [];
+        setTempoTapCount(0);
+      }, TEMPO_TAP_TIMEOUT_MS);
+      return;
+    }
+
+    try {
+      await engineApi.setTempoTargetBpm(bpm, powerOn);
+      flashStatus(`Tapped ${bpm} BPM`);
+    } catch (err) {
+      flashStatus(`Could not apply tap tempo: ${err}`);
+    }
+  }, [flashStatus, powerOn]);
+
   const handleResetTempo = useCallback(async () => {
+    window.clearTimeout(tempoTapTimerRef.current);
+    tempoTapsRef.current = [];
+    setTempoTapCount(0);
     await handleSetTempoPercent(100);
     flashStatus(`Tempo reset to 100% (${baseBpm} BPM)`);
   }, [handleSetTempoPercent, baseBpm, flashStatus]);
@@ -2058,7 +2105,11 @@ function useConsoleState() {
       const target = e.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
 
-      if (e.code === "Space") {
+      if (view === "stage" && e.key.toLowerCase() === "t" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (!e.repeat) void handleTapTempo(e.timeStamp);
+      } else if (e.code === "Space") {
+        if (target?.getAttribute("aria-keyshortcuts") === "T") return;
         e.preventDefault();
         togglePlay();
       } else if (e.key === "Tab") {
@@ -2087,6 +2138,8 @@ function useConsoleState() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    view,
+    handleTapTempo,
     togglePlay,
     handleToggleSlot,
     handleSkipSeconds,
@@ -2149,7 +2202,10 @@ function useConsoleState() {
     // tempo / pitch / key
     baseBpm,
     handleSetBaseBpm,
-    handleTapBpm,
+    handleTapBaseBpm,
+    handleTapTempo,
+    tempoTapCount,
+    tempoTargetBpm,
     tempoPercent,
     handleSetTempoPercent,
     handleSetTargetBpm,

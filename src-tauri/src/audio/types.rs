@@ -120,6 +120,11 @@ pub enum EngineCmd {
     Seek(f64),
     SetMasterVolume(f32),
     SetTempoRatio(f32),       // e.g. 0.80 for 80%
+    ResetUntappedTempo,
+    SetTempoTargetBpm {
+        bpm: f32,
+        play_if_paused: bool,
+    },
     SetBaseBpm(f32),          // override groove base BPM
     SetPitchSemitones(f32),   // e.g. -7.72
     SetPreserveFormants(bool),
@@ -200,6 +205,8 @@ pub struct Telemetry {
     pub position_sec: f64,
     pub duration_sec: f64,
     pub live_bpm: f32,
+    pub tempo_ratio: f32,
+    pub tempo_target_bpm: Option<f32>,
     pub beat_index: u8, // 0..4 for beat LED indicators
     pub bar_count: u32,
     pub layer_peaks: [f32; 3], // 0.0..=1.0 for 10-segment level LEDs

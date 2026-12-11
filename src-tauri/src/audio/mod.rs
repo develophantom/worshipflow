@@ -936,6 +936,154 @@ mod tests {
     }
 
     #[test]
+    fn tapped_tempo_survives_loading_and_playback_switches_without_moving_the_playhead() {
+        let sr = 48_000;
+        let mut dsp = RealtimeDsp::new(sr);
+        let mut block = vec![0.0; 480 * 2];
+        let slot_command = |slot, bpm| EngineCmd::LoadGrooveSlot {
+            slot,
+            clip: make_beat_click_clip(sr, bpm, 4),
+            loop_region: Some(LoopRegion {
+                a_sec: 0.0,
+                b_sec: 960.0 / bpm as f64,
+                enabled: true,
+            }),
+        };
+
+        dsp.apply_command(EngineCmd::SetSlotBpmSync(false));
+        dsp.apply_command(EngineCmd::SetTempoTargetBpm {
+            bpm: 100.0,
+            play_if_paused: true,
+        });
+        assert!(!dsp.snapshot_telemetry().is_playing);
+        dsp.apply_command(EngineCmd::ResetUntappedTempo);
+        dsp.apply_command(slot_command(0, 90.0));
+        dsp.apply_command(slot_command(1, 114.0));
+        dsp.apply_command(EngineCmd::LoadClip {
+            layer: LayerId::Percussion,
+            clip: make_beat_click_clip(sr, 140.0, 1),
+        });
+        dsp.apply_command(EngineCmd::Play);
+        for _ in 0..75 {
+            dsp.render_block(&mut block, 2);
+        }
+        let before_tap = dsp.snapshot_telemetry();
+        assert_eq!(before_tap.live_bpm, 100.0);
+        assert!((before_tap.position_sec - 0.75 * 100.0 / 90.0).abs() < 0.001);
+
+        dsp.apply_command(EngineCmd::SwitchGrooveSlot {
+            slot: 1,
+            mode: SlotSwitchMode::BarSync,
+            crossfade_secs: 0.012,
+        });
+        dsp.apply_command(EngineCmd::SetTempoTargetBpm {
+            bpm: 105.0,
+            play_if_paused: true,
+        });
+        let after_tap = dsp.snapshot_telemetry();
+        assert_eq!(after_tap.pending_groove_slot, Some(1));
+        assert_eq!(after_tap.position_sec, before_tap.position_sec);
+        assert_eq!(after_tap.beat_index, before_tap.beat_index);
+
+        for _ in 0..200 {
+            dsp.render_block(&mut block, 2);
+            if dsp.snapshot_telemetry().active_groove_slot == 1 {
+                break;
+            }
+        }
+        let switched = dsp.snapshot_telemetry();
+        assert_eq!(switched.active_groove_slot, 1);
+        assert_eq!(switched.tempo_target_bpm, Some(105.0));
+        assert_eq!(switched.live_bpm, 105.0);
+        assert_eq!(switched.beat_index, 0);
+        assert!(switched.position_sec < 0.011);
+
+        for _ in 0..50 {
+            dsp.render_block(&mut block, 2);
+        }
+        let advanced = dsp.snapshot_telemetry().position_sec - switched.position_sec;
+        assert!((advanced - 0.5 * 105.0 / 114.0).abs() < 0.001);
+
+        dsp.apply_command(EngineCmd::LoadClip {
+            layer: LayerId::Groove,
+            clip: make_beat_click_clip(sr, 132.0, 2),
+        });
+        assert_eq!(dsp.snapshot_telemetry().live_bpm, 105.0);
+        dsp.apply_command(EngineCmd::SetTempoRatio(1.0));
+        assert_eq!(dsp.snapshot_telemetry().tempo_target_bpm, None);
+        assert_eq!(dsp.snapshot_telemetry().live_bpm, 132.0);
+    }
+
+    #[test]
+    fn completing_tap_tempo_resumes_a_paused_loop_at_its_current_position() {
+        let sr = 48_000;
+        let mut dsp = RealtimeDsp::new(sr);
+        let mut block = vec![0.0; 480 * 2];
+        dsp.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 0,
+            clip: make_beat_click_clip(sr, 120.0, 2),
+            loop_region: Some(LoopRegion {
+                a_sec: 0.0,
+                b_sec: 4.0,
+                enabled: true,
+            }),
+        });
+        dsp.apply_command(EngineCmd::Play);
+        for _ in 0..50 {
+            dsp.render_block(&mut block, 2);
+        }
+        dsp.apply_command(EngineCmd::Pause);
+        let paused = dsp.snapshot_telemetry();
+
+        dsp.apply_command(EngineCmd::SetTempoTargetBpm {
+            bpm: 112.0,
+            play_if_paused: false,
+        });
+        dsp.render_block(&mut block, 2);
+        assert!(!dsp.snapshot_telemetry().is_playing);
+        assert_eq!(dsp.snapshot_telemetry().position_sec, paused.position_sec);
+
+        dsp.apply_command(EngineCmd::SetTempoTargetBpm {
+            bpm: 96.0,
+            play_if_paused: true,
+        });
+        let resumed = dsp.snapshot_telemetry();
+        assert!(resumed.is_playing);
+        assert_eq!(resumed.live_bpm, 96.0);
+        assert_eq!(resumed.position_sec, paused.position_sec);
+        dsp.render_block(&mut block, 2);
+        let advanced = dsp.snapshot_telemetry().position_sec - resumed.position_sec;
+        assert!((advanced - 0.01 * 96.0 / 120.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn tap_target_uses_a_shared_playable_bpm_when_decks_have_different_rate_limits() {
+        let sr = 48_000;
+        let mut dsp = RealtimeDsp::new(sr);
+        dsp.apply_command(EngineCmd::SetTempoTargetBpm {
+            bpm: 180.0,
+            play_if_paused: false,
+        });
+        dsp.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 0,
+            clip: make_beat_click_clip(sr, 220.0, 1),
+            loop_region: None,
+        });
+        dsp.apply_command(EngineCmd::LoadGrooveSlot {
+            slot: 1,
+            clip: make_beat_click_clip(sr, 40.0, 1),
+            loop_region: None,
+        });
+        let limited = dsp.snapshot_telemetry();
+        assert_eq!(limited.tempo_target_bpm, Some(180.0));
+        assert_eq!(limited.live_bpm, 80.0);
+        assert!((limited.tempo_ratio - 80.0 / 220.0).abs() < 1e-6);
+
+        dsp.apply_command(EngineCmd::ClearGrooveSlot { slot: 1 });
+        assert_eq!(dsp.snapshot_telemetry().live_bpm, 180.0);
+    }
+
+    #[test]
     fn switching_between_90bpm_and_114bpm_stays_bpm_and_phase_locked_without_silence_or_clicks() {
         let sr = 48_000;
         let mut dsp = RealtimeDsp::new(sr);

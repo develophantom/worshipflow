@@ -23,6 +23,7 @@ const SHORTCUTS: [string, string][] = [
   ["L", "Toggle the A–B loop"],
   ["P", "Toggle the ambient pad"],
   ["B", "Arm the bar-sync percussion lift"],
+  ["T", "Tap four beats to set the Stage tempo"],
   ["1 – 4", "Fire one-shot FX pads"],
   ["Shift-drag", "Draw an A–B region on the waveform"],
   ["⌘/Ctrl-scroll", "Zoom the waveform at the cursor"],
@@ -39,7 +40,7 @@ export function SettingsView() {
     handleSelectOutputDevice,
     baseBpm,
     handleSetBaseBpm,
-    handleTapBpm,
+    handleTapBaseBpm,
     autoResetOnLoad,
     setAutoResetOnLoad,
     metroEnabled,
@@ -119,14 +120,14 @@ export function SettingsView() {
               <Button variant="secondary" size="xs" className="font-mono" onClick={() => handleSetBaseBpm(baseBpm * 2)}>
                 ×2
               </Button>
-              <Button variant="secondary" size="xs" onClick={handleTapBpm}>
-                Tap
+              <Button variant="secondary" size="xs" onClick={handleTapBaseBpm} title="Tap to calibrate the source BPM">
+                Calibrate
               </Button>
             </div>
           </SettingRow>
           <SettingRow
             label="Auto-reset Tempo & Pitch"
-            hint="Resets to 100% / 0.00 st when loading a new track (presets keep their saved values)"
+            hint="Resets speed and pitch on load. A tapped tempo stays active until reset."
           >
             <Switch
               checked={autoResetOnLoad}

@@ -75,6 +75,8 @@ pub fn run() {
             commands::seek,
             commands::set_master_volume,
             commands::set_tempo,
+            commands::reset_untapped_tempo,
+            commands::set_tempo_target_bpm,
             commands::set_base_bpm,
             commands::set_pitch,
             commands::set_preserve_formants,
