@@ -18,7 +18,8 @@ mod tests {
     use super::fx::{ShimmerReverb, VocalAttenuator};
     use super::oneshot::OneShotPool;
     use super::pad_synth::PadSynth;
-    use super::types::{AudioClip, EngineCmd, ExportRequest, LayerId, LoopRegion, SlotSwitchMode};
+    use super::sequencer::Pattern;
+    use super::types::{AudioClip, ClickRouting, EngineCmd, ExportRequest, LayerId, LoopRegion, SlotSwitchMode};
     use std::f32::consts::TAU;
     use std::sync::Arc;
 
@@ -200,6 +201,8 @@ mod tests {
             duration_secs: 1.0,
             bit_depth: 24,
             tempo_ratio: 1.0,
+            percussion_pattern: None,
+            percussion_pattern_active: None,
             pitch_semitones: 0.0,
             groove_follow_key: true,
             loop_region: LoopRegion::default(),
@@ -235,7 +238,115 @@ mod tests {
         // 22,050 frames @ 44.1 kHz output = 0.50 s of playback on the 48 kHz clip
         assert!((deck_44k.position_sec() - 0.5).abs() < 0.02);
 
+        let rhythm = ExportRequest {
+            percussion_pattern: Some(Pattern::default()),
+            percussion_pattern_active: Some(true),
+            volumes: [0.0, 0.8, 0.0],
+            pad_enabled: false,
+            ..req
+        };
+        render_offline_wav(&rhythm, 48_000, None, None).expect("pattern export failed");
+        let samples = hound::WavReader::open(&path)
+            .expect("open pattern export")
+            .samples::<i32>()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>();
+        assert!(samples.iter().any(|sample| sample.abs() > 100_000));
+
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cues_the_next_song_section_on_the_downbeat_from_a_held_vamp() {
+        let mut dsp = RealtimeDsp::new(48_000);
+        let mut block = vec![0.0; 480 * 2];
+        dsp.apply_command(EngineCmd::LoadClip {
+            layer: LayerId::Groove,
+            clip: make_sine_clip(48_000, 10.0, 220.0),
+        });
+        dsp.apply_command(EngineCmd::CueSection(Some(LoopRegion {
+            a_sec: 0.0, b_sec: 2.0, enabled: true,
+        })));
+        assert!(!dsp.snapshot_telemetry().is_playing);
+        dsp.apply_command(EngineCmd::Play);
+        for _ in 0..250 {
+            dsp.render_block(&mut block, 2);
+        }
+        let held = dsp.snapshot_telemetry();
+        assert!((held.position_sec - 0.5).abs() < 0.001);
+
+        let target = LoopRegion { a_sec: 4.25, b_sec: 6.25, enabled: false };
+        dsp.apply_command(EngineCmd::CueSection(Some(target)));
+        for _ in 0..140 {
+            dsp.render_block(&mut block, 2);
+        }
+        let waiting = dsp.snapshot_telemetry();
+        assert_eq!(waiting.pending_section.map(|section| section.a_sec), Some(target.a_sec));
+        assert!(waiting.position_sec < 2.0);
+        for _ in 0..20 {
+            dsp.render_block(&mut block, 2);
+        }
+        let switched = dsp.snapshot_telemetry();
+        assert!(switched.pending_section.is_none());
+        assert!((switched.position_sec - 4.35).abs() < 0.002);
+        assert_eq!(switched.beat_index, 0);
+        assert_eq!(switched.section_revision, held.section_revision + 1);
+    }
+
+    #[test]
+    fn routes_test_click_and_count_in_to_the_selected_outputs() {
+        for (route, channels, click_channel) in [
+            (ClickRouting::Split, 2, Some(1)),
+            (ClickRouting::Aux, 4, Some(2)),
+            (ClickRouting::Aux, 2, None),
+        ] {
+            let mut dsp = RealtimeDsp::new(48_000);
+            dsp.apply_command(EngineCmd::SetClickRouting(route));
+            let mut block = vec![0.0; 480 * channels];
+            for command in [EngineCmd::TestClick, EngineCmd::TriggerCountIn] {
+                dsp.apply_command(command);
+                dsp.render_block(&mut block, channels);
+                for channel in 0..channels {
+                    let peak = block.chunks_exact(channels)
+                        .map(|frame| frame[channel].abs())
+                        .fold(0.0, f32::max);
+                    if click_channel == Some(channel) {
+                        assert!(peak > 0.1);
+                    } else {
+                        assert_eq!(peak, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_recalled_pattern_arms_on_the_next_bar_at_the_tapped_tempo() {
+        let mut dsp = RealtimeDsp::new(48_000);
+        let mut block = vec![0.0; 480 * 2];
+        let mut pattern = Pattern::default();
+        pattern.grid.fill([0; super::sequencer::MAX_STEPS]);
+        pattern.grid[0][0] = 127;
+        dsp.apply_command(EngineCmd::SetPattern(pattern));
+        dsp.apply_command(EngineCmd::SetTempoTargetBpm { bpm: 96.0, play_if_paused: false });
+        dsp.apply_command(EngineCmd::Play);
+        for _ in 0..50 {
+            dsp.render_block(&mut block, 2);
+        }
+        dsp.apply_command(EngineCmd::SetPercussionPatternMode(true));
+        assert!(dsp.snapshot_telemetry().percussion_sync_pending);
+        for _ in 0..195 {
+            dsp.render_block(&mut block, 2);
+            assert!(block.iter().all(|&sample| sample == 0.0));
+        }
+        for _ in 0..10 {
+            dsp.render_block(&mut block, 2);
+        }
+        let live = dsp.snapshot_telemetry();
+        assert_eq!(live.live_bpm, 96.0);
+        assert!(live.percussion_active);
+        assert_eq!(live.pattern_step, 0);
+        assert!(live.layer_peaks[1] > 0.1);
     }
 
     #[test]

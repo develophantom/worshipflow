@@ -35,6 +35,9 @@ import {
   SetlistItem,
   SlotSwitchMode,
   Telemetry,
+  type ClickRouting,
+  type PercussionPattern,
+  type SavedPattern,
   type MidiAction,
   type MidiBinding,
   type MidiFeedback,
@@ -142,6 +145,9 @@ export const DEFAULT_TELEMETRY: Telemetry = {
   count_in_remaining_beats: 0,
   active_groove_slot: 0,
   pending_groove_slot: null,
+  pending_section: null,
+  cued_section: null,
+  section_revision: 0,
   slot_crossfade_progress: 0,
   pattern_mode: false,
   pattern_step: 0,
@@ -180,7 +186,10 @@ export interface SceneMorph {
 }
 
 /** Layer 2 step sequencer voices, mirroring `audio/sequencer.rs`. */
-export const DRUM_VOICES = ["Kick", "Snare", "Hat", "Open", "Clap", "Tom"] as const;
+export const DRUM_VOICES = [
+  "Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom", "High Conga", "Low Conga", "Shaker", "Cowbell", "Güiro",
+] as const;
+export const DEFAULT_DRUM_VOICE_COUNT = 6;
 export const MAX_PATTERN_STEPS = 32;
 
 /** grid[voice][step] = velocity 0..127, where 0 means the step is off. */
@@ -303,9 +312,11 @@ function useConsoleState() {
   // can render it and persist it; the engine holds the authoritative copy.
   const [patternMode, setPatternMode] = useState(false);
   const [patternGrid, setPatternGrid] = useState<PatternGrid>(defaultPatternGrid);
+  const [extraPatternVoices, setExtraPatternVoices] = useState<number[]>([]);
   const [patternLength, setPatternLength] = useState(16);
   const [patternSwing, setPatternSwing] = useState(0);
   const [patternRecord, setPatternRecord] = useState(false);
+  const [savedPatterns, setSavedPatterns] = useState<SavedPattern[]>([]);
   const lastRecordRevRef = useRef(0);
   const preSoloMutesRef = useRef<[boolean, boolean, boolean] | null>(null);
   /** Non-null only while a scene crossfade is in flight. */
@@ -325,6 +336,8 @@ function useConsoleState() {
   const [metroEnabled, setMetroEnabled] = useState(false);
   const [metroVol, setMetroVol] = useState(0.45);
   const [countInBars, setCountInBars] = useState(1);
+  const [clickRouting, setClickRouting] = useState<ClickRouting>("main");
+  const sectionRevisionRef = useRef(0);
 
   // Queue
   const [queue, setQueue] = useState<QueueTrack[]>([]);
@@ -385,6 +398,17 @@ function useConsoleState() {
     guard("Setlist unavailable", async () => {
       const items = await presetStore.loadSetlist();
       if (mounted) setSetlist(items);
+    });
+    guard("Saved patterns unavailable", async () => {
+      const patterns = await presetStore.loadPatterns();
+      if (mounted) setSavedPatterns(patterns);
+    });
+    guard("Click routing unavailable", async () => {
+      const route = await presetStore.loadClickRouting();
+      if (mounted) {
+        await engineApi.setClickRouting(route);
+        if (mounted) setClickRouting(route);
+      }
     });
     guard("Queue unavailable", async () => {
       const items = await presetStore.loadQueue();
@@ -1275,6 +1299,11 @@ function useConsoleState() {
 
         // Apply master gain, mutes, percussion arm state, and key BEFORE enabling pad or resuming
         await engineApi.setMasterVolume(powerOn ? masterVol : 0);
+        await engineApi.setPattern({
+          grid: patternGrid, length_steps: patternLength, steps_per_bar: 16, swing: patternSwing,
+        });
+        if (patternMode) await engineApi.setPercussionPatternMode(true);
+        await engineApi.setPatternRecord(patternRecord);
         await Promise.all([
           engineApi.setLayerMute("groove", mutes[0]),
           engineApi.setLayerMute("percussion", mutes[1]),
@@ -1324,6 +1353,11 @@ function useConsoleState() {
       telemetry.is_playing,
       telemetry.position_sec,
       telemetry.percussion_active,
+      patternGrid,
+      patternLength,
+      patternMode,
+      patternRecord,
+      patternSwing,
       powerOn,
       masterVol,
       mutes,
@@ -1358,7 +1392,7 @@ function useConsoleState() {
     if (telemetry.is_playing) {
       await engineApi.pause();
     } else {
-      if (!grooveMeta && queue.length > 0) {
+      if (!grooveMeta && !patternMode && queue.length > 0) {
         await playQueueIndex(currentQueueIdx >= 0 ? currentQueueIdx : 0, true);
         return;
       }
@@ -1368,6 +1402,7 @@ function useConsoleState() {
     cancelPendingFadeOut,
     telemetry.is_playing,
     grooveMeta,
+    patternMode,
     queue.length,
     currentQueueIdx,
     playQueueIndex,
@@ -1559,14 +1594,22 @@ function useConsoleState() {
       flashStatus(`Could not apply tap tempo: ${err}`);
     }
   }, [flashStatus, powerOn]);
+  const handleTapTempoRef = useRef(handleTapTempo);
+  handleTapTempoRef.current = handleTapTempo;
+  const midiTapClockRef = useRef<{ hardwareUs: number; appMs: number } | null>(null);
 
-  const handleResetTempo = useCallback(async () => {
+  const clearTempoTaps = useCallback(() => {
     window.clearTimeout(tempoTapTimerRef.current);
     tempoTapsRef.current = [];
     setTempoTapCount(0);
+    midiTapClockRef.current = null;
+  }, []);
+
+  const handleResetTempo = useCallback(async () => {
+    clearTempoTaps();
     await handleSetTempoPercent(100);
     flashStatus(`Tempo reset to 100% (${baseBpm} BPM)`);
-  }, [handleSetTempoPercent, baseBpm, flashStatus]);
+  }, [clearTempoTaps, handleSetTempoPercent, baseBpm, flashStatus]);
 
   const handleSetPitchSemitones = useCallback(
     async (st: number) => {
@@ -1641,7 +1684,7 @@ function useConsoleState() {
   }, [grooveFollowKey]);
 
   /* ── Loop ──────────────────────────────────────────────────────────── */
-  const updateLoop = useCallback(async (next: LoopRegion) => {
+  const rememberLoop = useCallback((next: LoopRegion) => {
     setLoopRegion(next);
     const slotIdx = activeGrooveSlotRef.current;
     setGrooveSlots((prev) => {
@@ -1651,8 +1694,18 @@ function useConsoleState() {
       updated[slotIdx] = { ...cur, loopRegion: next };
       return updated;
     });
-    await engineApi.setLoopRegion(next);
   }, []);
+
+  const updateLoop = useCallback(async (next: LoopRegion) => {
+    rememberLoop(next);
+    await engineApi.setLoopRegion(next);
+  }, [rememberLoop]);
+
+  useEffect(() => {
+    if (sectionRevisionRef.current === telemetry.section_revision) return;
+    sectionRevisionRef.current = telemetry.section_revision;
+    if (telemetry.cued_section) rememberLoop(telemetry.cued_section);
+  }, [telemetry.section_revision, telemetry.cued_section, rememberLoop]);
 
   const handleSetLoopA = useCallback(() => {
     const a = telemetry.position_sec;
@@ -1817,37 +1870,45 @@ function useConsoleState() {
     async (portName: string) => {
       try {
         await engineApi.connectMidiInput(portName);
+        clearTempoTaps();
         setMidiPort(portName);
+        setMidiLearning(null);
         await refreshMidiBindings();
         flashStatus(`MIDI connected: ${portName}`);
       } catch (err) {
         flashStatus(`MIDI connect failed: ${err}`);
       }
     },
-    [refreshMidiBindings, flashStatus],
+    [clearTempoTaps, refreshMidiBindings, flashStatus],
   );
 
   const handleDisconnectMidi = useCallback(async () => {
     try {
       await engineApi.disconnectMidiInput();
+      clearTempoTaps();
       setMidiPort(null);
+      setMidiLearning(null);
       flashStatus("MIDI disconnected");
     } catch (err) {
       flashStatus(`MIDI disconnect failed: ${err}`);
     }
-  }, [flashStatus]);
+  }, [clearTempoTaps, flashStatus]);
 
   const handleStartMidiLearn = useCallback(
     async (action: MidiAction) => {
+      if (action.kind === "tap_tempo") clearTempoTaps();
+      setMidiLearning(action);
+      flashStatus(action.kind === "tap_tempo"
+        ? "Press the pedal you want to use for tap tempo"
+        : "Learning — move the control you want to bind");
       try {
         await engineApi.startMidiLearn(action);
-        setMidiLearning(action);
-        flashStatus("Learning — move the control you want to bind");
       } catch (err) {
+        setMidiLearning(null);
         flashStatus(`Learn failed: ${err}`);
       }
     },
-    [flashStatus],
+    [clearTempoTaps, flashStatus],
   );
 
   const handleCancelMidiLearn = useCallback(async () => {
@@ -1896,8 +1957,21 @@ function useConsoleState() {
       await engineApi.subscribeMidi((feedback) => {
         if (!mounted) return;
         setMidiLast(feedback);
+        if (feedback.error) flashStatus(`Could not save MIDI binding. ${feedback.error}`);
+        if (typeof feedback.tap_timestamp_us === "number") {
+          // Retain hardware timing across IPC deliveries and share the Stage's tap gesture.
+          const previous = midiTapClockRef.current;
+          const hardwareUs = feedback.tap_timestamp_us;
+          const gapMs = previous ? (hardwareUs - previous.hardwareUs) / 1000 : -1;
+          const appMs = previous && gapMs > 0 && gapMs <= TEMPO_TAP_TIMEOUT_MS
+            ? previous.appMs + gapMs
+            : performance.now();
+          midiTapClockRef.current = { hardwareUs, appMs };
+          void handleTapTempoRef.current(appMs);
+        }
         if (feedback.learned) {
           setMidiLearning(null);
+          flashStatus(`Saved MIDI mapping for ${feedback.label}`);
           void engineApi
             .listMidiBindings()
             .then((b) => mounted && setMidiBindings(b))
@@ -1924,13 +1998,13 @@ function useConsoleState() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [flashStatus]);
 
   const handleTogglePatternMode = useCallback(async () => {
     const next = !patternMode;
-    setPatternMode(next);
     try {
       await engineApi.setPercussionPatternMode(next);
+      setPatternMode(next);
       flashStatus(
         next
           ? "Layer 2 source: step sequencer — press Play to run the pattern"
@@ -1940,6 +2014,41 @@ function useConsoleState() {
       flashStatus(`Sequencer unavailable: ${err}`);
     }
   }, [patternMode, flashStatus]);
+
+  const savePattern = useCallback(async (name: string) => {
+    const pattern: PercussionPattern = {
+      grid: patternGrid,
+      length_steps: patternLength,
+      steps_per_bar: 16,
+      swing: patternSwing,
+    };
+    const match = savedPatterns.find((item) => item.name === name);
+    const saved = { id: match?.id ?? crypto.randomUUID(), name, pattern, extraVoices: extraPatternVoices };
+    const next = match
+      ? savedPatterns.map((item) => item.id === saved.id ? saved : item)
+      : [...savedPatterns, saved];
+    await presetStore.savePatterns(next);
+    setSavedPatterns(next);
+    flashStatus(`Saved pattern “${name}”`);
+    return saved.id;
+  }, [patternGrid, patternLength, patternSwing, savedPatterns, extraPatternVoices, flashStatus]);
+
+  const loadPattern = useCallback(async ({ name, pattern, extraVoices = [] }: SavedPattern) => {
+    await engineApi.setPattern(pattern);
+    setPatternGrid(DRUM_VOICES.map((_, voice) =>
+      pattern.grid[voice] ?? new Array<number>(MAX_PATTERN_STEPS).fill(0),
+    ));
+    setExtraPatternVoices(extraVoices);
+    setPatternLength(pattern.length_steps);
+    setPatternSwing(pattern.swing);
+    flashStatus(`Loaded pattern “${name}”`);
+  }, [flashStatus]);
+
+  const deletePattern = useCallback(async (id: string) => {
+    const next = savedPatterns.filter((item) => item.id !== id);
+    await presetStore.savePatterns(next);
+    setSavedPatterns(next);
+  }, [savedPatterns]);
 
   const handleSetPatternStep = useCallback(
     async (voice: number, step: number, velocity: number) => {
@@ -2263,6 +2372,24 @@ function useConsoleState() {
     [],
   );
 
+  const handleClickRouting = useCallback(async (route: ClickRouting) => {
+    try {
+      await engineApi.setClickRouting(route);
+      setClickRouting(route);
+      await presetStore.saveClickRouting(route);
+    } catch (err) {
+      flashStatus(`Click routing failed: ${err}`);
+    }
+  }, [flashStatus]);
+
+  const handleTestClick = useCallback(async () => {
+    try {
+      await engineApi.testClickOutput();
+    } catch (err) {
+      flashStatus(`Click test failed: ${err}`);
+    }
+  }, [flashStatus]);
+
   /* ── Setlist ───────────────────────────────────────────────────────── */
   const handleSaveToSetlist = useCallback(async () => {
     const name =
@@ -2335,6 +2462,12 @@ function useConsoleState() {
           setSourceKeyMidi(meta.detected_key_midi);
           setSourceIsMinor(meta.is_minor);
           await engineApi.setBaseBpm(item.baseBpm);
+          const slot = activeGrooveSlotRef.current;
+          setGrooveSlots((prev) => {
+            const next: typeof prev = [prev[0], prev[1]];
+            next[slot] = { meta, baseBpm: item.baseBpm, loopRegion: item.loopRegion };
+            return next;
+          });
         } catch (err) {
           flashStatus(`Could not reload groove file: ${err}`);
         }
@@ -2377,7 +2510,7 @@ function useConsoleState() {
       flashStatus(`Rendering offline ${exportBitDepth}-bit WAV...`);
       const durationSecs =
         loopRegion.enabled && loopRegion.b_sec > loopRegion.a_sec
-          ? (loopRegion.b_sec - loopRegion.a_sec) * 2
+          ? (loopRegion.b_sec - loopRegion.a_sec) * 2 / (tempoPercent / 100)
           : grooveMeta
             ? grooveMeta.duration_sec / (tempoPercent / 100)
             : 24;
@@ -2387,6 +2520,10 @@ function useConsoleState() {
         duration_secs: durationSecs,
         bit_depth: exportBitDepth,
         tempo_ratio: tempoPercent / 100,
+        percussion_pattern: patternMode ? {
+          grid: patternGrid, length_steps: patternLength, steps_per_bar: 16, swing: patternSwing,
+        } : undefined,
+        percussion_pattern_active: patternMode ? telemetry.percussion_active : undefined,
         pitch_semitones: pitchSemitones,
         groove_follow_key: grooveFollowKey,
         loop_region: loopRegion,
@@ -2415,6 +2552,11 @@ function useConsoleState() {
     padKeyMidi,
     padIsMinor,
     exportBitDepth,
+    patternGrid,
+    patternLength,
+    patternMode,
+    patternSwing,
+    telemetry.percussion_active,
     loopRegion,
     tempoPercent,
     pitchSemitones,
@@ -2445,6 +2587,7 @@ function useConsoleState() {
         e.preventDefault();
         togglePlay();
       } else if (e.key === "Tab") {
+        if (view !== "stage" || target?.closest("[data-native-tab]")) return;
         e.preventDefault();
         void handleToggleSlot();
       } else if (e.key === "ArrowLeft") {
@@ -2602,6 +2745,12 @@ function useConsoleState() {
     patternMode,
     handleTogglePatternMode,
     patternGrid,
+    extraPatternVoices,
+    setExtraPatternVoices,
+    savedPatterns,
+    savePattern,
+    loadPattern,
+    deletePattern,
     handleTogglePatternStep,
     handleSetPatternStep,
     patternLength,
@@ -2633,6 +2782,9 @@ function useConsoleState() {
     metroEnabled,
     metroVol,
     countInBars,
+    clickRouting,
+    handleClickRouting,
+    handleTestClick,
     updateMetronome,
     handleCountIn,
     // transport

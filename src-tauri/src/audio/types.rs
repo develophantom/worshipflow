@@ -1,3 +1,4 @@
+use super::sequencer::Pattern;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -33,6 +34,15 @@ pub struct LoopRegion {
     pub a_sec: f64,
     pub b_sec: f64,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickRouting {
+    #[default]
+    Main,
+    Split,
+    Aux,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +107,8 @@ pub struct ExportRequest {
     pub duration_secs: f64,
     pub bit_depth: u16, // 16 or 24
     pub tempo_ratio: f32,
+    pub percussion_pattern: Option<Pattern>,
+    pub percussion_pattern_active: Option<bool>,
     pub pitch_semitones: f32,
     pub groove_follow_key: bool,
     pub loop_region: LoopRegion,
@@ -130,6 +142,7 @@ pub enum EngineCmd {
     SetPreserveFormants(bool),
     SetGrooveFollowKey(bool), // false = un-pitched groove/drums
     SetLoop(LoopRegion),
+    CueSection(Option<LoopRegion>),
     LoadClip {
         layer: LayerId,
         clip: Arc<AudioClip>,
@@ -196,10 +209,13 @@ pub enum EngineCmd {
         count_in_bars: u8,
     },
     TriggerCountIn,
+    SetClickRouting(ClickRouting),
+    TestClick,
 
     // ── Layer 2 step sequencer (prototype) ──
     /// Swap Layer 2 between its audio clip and the built-in step sequencer.
     SetPercussionPatternMode(bool),
+    SetPattern(Pattern),
     SetPatternStep {
         voice: u8,
         step: u8,
@@ -236,6 +252,9 @@ pub struct Telemetry {
     pub count_in_remaining_beats: u8,
     pub active_groove_slot: u8,
     pub pending_groove_slot: Option<u8>,
+    pub pending_section: Option<LoopRegion>,
+    pub cued_section: Option<LoopRegion>,
+    pub section_revision: u32,
     pub slot_crossfade_progress: f32,
     /// Layer 2 step sequencer: playhead position and whether it is the source.
     pub pattern_mode: bool,

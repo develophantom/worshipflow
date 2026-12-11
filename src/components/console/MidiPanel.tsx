@@ -24,6 +24,7 @@ const BINDABLE: { group: string; items: { label: string; action: MidiAction }[] 
     group: "Transport",
     items: [
       { label: "Play / pause", action: { kind: "toggle_play" } },
+      { label: "Tap tempo", action: { kind: "tap_tempo" } },
       { label: "Stop", action: { kind: "stop" } },
       { label: "Count-in", action: { kind: "trigger_count_in" } },
       { label: "Percussion bar-sync", action: { kind: "arm_percussion_bar_sync" } },
@@ -216,6 +217,7 @@ export function MidiPanel() {
                     variant={learningThis ? "default" : "secondary"}
                     size="xs"
                     className={cn("w-14 shrink-0", learningThis && "animate-pulse")}
+                    aria-label={learningThis ? `Cancel learning ${label}` : `Learn ${label}`}
                     onClick={() =>
                       learningThis
                         ? handleCancelMidiLearn()

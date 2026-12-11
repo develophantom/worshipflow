@@ -55,6 +55,7 @@ impl MidiTrigger {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MidiAction {
     TogglePlay,
+    TapTempo,
     Stop,
     TriggerOneShot { id: u8 },
     ApplyScene { index: u8 },
@@ -103,6 +104,8 @@ pub struct MidiFeedback {
     pub value: u8,
     /// True when this message was captured to satisfy a pending Learn.
     pub learned: bool,
+    pub tap_timestamp_us: Option<u64>,
+    pub error: Option<String>,
 }
 
 /// Soft-takeover state for one continuous control.
@@ -119,10 +122,42 @@ pub struct MidiState {
     /// Set while the UI is waiting to bind the next message received.
     pub learning: Option<MidiAction>,
     takeover: HashMap<String, Takeover>,
+    tap_cc_down: bool,
     pub port_name: Option<String>,
 }
 
 impl MidiState {
+    pub fn replace_bindings(&mut self, bindings: Vec<Binding>) {
+        let tap_trigger = |items: &[Binding]| {
+            items.iter().find(|b| b.action == MidiAction::TapTempo).map(|b| b.trigger)
+        };
+        if tap_trigger(&self.bindings) != tap_trigger(&bindings) {
+            self.tap_cc_down = false;
+        }
+        self.bindings = bindings;
+    }
+
+    /// The press used for Learn only binds the action. A CC pedal then has
+    /// to release before its next press can count as a tap.
+    pub fn finish_learning(&mut self, bindings: Vec<Binding>, trigger: MidiTrigger) {
+        self.replace_bindings(bindings);
+        if self.learning == Some(MidiAction::TapTempo) {
+            self.tap_cc_down = trigger.is_continuous();
+        }
+        self.learning = None;
+    }
+
+    pub fn learn_candidate(&self, trigger: MidiTrigger, value: u8) -> Option<Vec<Binding>> {
+        let action = self.learning?;
+        if action == MidiAction::TapTempo && trigger.is_continuous() && value < 64 {
+            return None;
+        }
+        let mut bindings = self.bindings.clone();
+        bindings.retain(|b| b.action != action && b.trigger != trigger);
+        bindings.push(Binding { trigger, action });
+        Some(bindings)
+    }
+
     fn takeover_key(action: &MidiAction) -> String {
         format!("{action:?}")
     }
@@ -264,6 +299,8 @@ pub fn parse_message(bytes: &[u8]) -> Option<(MidiTrigger, u8)> {
 pub fn action_to_commands(action: MidiAction, value01: f32, scenes: &[crate::audio::types::SceneMix]) -> Vec<EngineCmd> {
     match action {
         MidiAction::TogglePlay => vec![EngineCmd::Play],
+        // The Stage owns the one-bar gesture. Only pedal taps use its input path.
+        MidiAction::TapTempo => Vec::new(),
         MidiAction::Stop => vec![EngineCmd::Stop],
         MidiAction::TriggerCountIn => vec![EngineCmd::TriggerCountIn],
         MidiAction::TriggerOneShot { id } => vec![EngineCmd::TriggerOneShot(id)],
@@ -315,15 +352,15 @@ pub struct MidiHub {
 
 impl Default for MidiHub {
     fn default() -> Self {
-        Self::new()
+        Self::new(default_bindings())
     }
 }
 
 impl MidiHub {
-    pub fn new() -> Self {
+    pub fn new(bindings: Vec<Binding>) -> Self {
         Self {
             state: Arc::new(Mutex::new(MidiState {
-                bindings: default_bindings(),
+                bindings,
                 ..Default::default()
             })),
             connection: None,
@@ -352,6 +389,8 @@ impl MidiHub {
         }
         if let Ok(mut st) = self.state.lock() {
             st.port_name = None;
+            st.tap_cc_down = false;
+            st.learning = None;
         }
     }
 
@@ -363,7 +402,7 @@ impl MidiHub {
     /// callback thread for every actionable message.
     pub fn connect<F>(&mut self, port_name: &str, on_message: F) -> Result<(), String>
     where
-        F: Fn(MidiTrigger, u8, Arc<Mutex<MidiState>>) + Send + 'static,
+        F: Fn(u64, MidiTrigger, u8, Arc<Mutex<MidiState>>) + Send + 'static,
     {
         self.disconnect();
 
@@ -381,9 +420,9 @@ impl MidiHub {
             .connect(
                 &port,
                 "worshipflow-in",
-                move |_timestamp, bytes, _| {
+                move |timestamp, bytes, _| {
                     if let Some((trigger, value)) = parse_message(bytes) {
-                        on_message(trigger, value, Arc::clone(&state));
+                        on_message(timestamp, trigger, value, Arc::clone(&state));
                     }
                 },
                 (),
@@ -413,6 +452,14 @@ pub fn resolve(
 
     let value01 = value as f32 / 127.0;
 
+    if action == MidiAction::TapTempo && trigger.is_continuous() {
+        let pressed = value >= 64;
+        let was_pressed = std::mem::replace(&mut state.tap_cc_down, pressed);
+        if !pressed || was_pressed {
+            return None;
+        }
+    }
+
     if action.is_continuous() && trigger.is_continuous() {
         let applied = state.resolve_takeover(action, value01)?;
         Some((action, applied))
@@ -424,6 +471,30 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learning_a_tap_pedal_ignores_release_and_does_not_count_the_learning_press() {
+        let trigger = MidiTrigger::Cc { channel: 0, controller: 64 };
+        let mut st = MidiState {
+            bindings: default_bindings(),
+            learning: Some(MidiAction::TapTempo),
+            ..Default::default()
+        };
+        assert!(st.learn_candidate(trigger, 0).is_none());
+        let learned = st.learn_candidate(trigger, 127).expect("learn pedal press");
+        let saved = serde_json::to_value(&learned).unwrap();
+        let restored: Vec<Binding> = serde_json::from_value(saved).unwrap();
+        st.finish_learning(restored, trigger);
+
+        assert!(st.learning.is_none());
+        assert!(resolve(&mut st, trigger, 127).is_none());
+        assert!(resolve(&mut st, trigger, 0).is_none());
+        for _ in 0..4 {
+            assert_eq!(resolve(&mut st, trigger, 127), Some((MidiAction::TapTempo, 1.0)));
+            assert!(resolve(&mut st, trigger, 115).is_none());
+            assert!(resolve(&mut st, trigger, 0).is_none());
+        }
+    }
 
     #[test]
     fn parses_the_messages_we_act_on() {

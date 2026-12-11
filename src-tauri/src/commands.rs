@@ -4,8 +4,9 @@ use crate::audio::cache::{
 use crate::audio::clip::{compute_waveform_peaks, load_audio_clip};
 use crate::audio::engine::AudioEngineHandle;
 use crate::audio::exporter::{render_offline_wav, ExportResult};
+use crate::audio::sequencer::{Pattern, MAX_STEPS};
 use crate::audio::types::{
-    midi_to_key_name, AudioClip, ClipMetadata, EngineCmd, ExportRequest, LayerId, LoopRegion,
+    midi_to_key_name, AudioClip, ClickRouting, ClipMetadata, EngineCmd, ExportRequest, LayerId, LoopRegion,
     SceneMix, SlotSwitchMode, Telemetry,
 };
 use crate::midi::{
@@ -17,9 +18,40 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{ipc::Channel, AppHandle, Manager, State};
+use tauri_plugin_store::StoreExt;
 use triple_buffer::Output;
 
 const CLIP_CACHE_CAPACITY: usize = 8;
+const MIDI_BINDINGS_FILE: &str = "worshipflow-midi.json";
+
+pub fn restore_midi_bindings(app: &AppHandle) -> Vec<Binding> {
+    app.store_builder(MIDI_BINDINGS_FILE)
+        .disable_auto_save()
+        .build()
+        .ok()
+        .and_then(|store| store.get("bindings"))
+        .and_then(|bindings| serde_json::from_value(bindings).ok())
+        .unwrap_or_else(default_bindings)
+}
+
+fn save_midi_bindings(app: &AppHandle, bindings: &[Binding]) -> Result<(), String> {
+    let store = app
+        .store_builder(MIDI_BINDINGS_FILE)
+        .disable_auto_save()
+        .build()
+        .map_err(|err| err.to_string())?;
+    let previous = store.get("bindings");
+    store.set("bindings", serde_json::to_value(bindings).map_err(|err| err.to_string())?);
+    if let Err(err) = store.save() {
+        if let Some(previous) = previous {
+            store.set("bindings", previous);
+        } else {
+            store.delete("bindings");
+        }
+        return Err(err.to_string());
+    }
+    Ok(())
+}
 
 pub struct CachedClip {
     pub path: String,
@@ -30,6 +62,7 @@ pub struct CachedClip {
 #[derive(Debug, Clone, Serialize)]
 pub struct EngineInfo {
     pub sample_rate: u32,
+    pub output_channels: u16,
     pub device_name: String,
 }
 
@@ -143,6 +176,7 @@ pub fn get_engine_info(state: State<'_, AppState>) -> Result<EngineInfo, String>
     let eng = state.engine.lock().map_err(|e| e.to_string())?;
     Ok(EngineInfo {
         sample_rate: eng.sample_rate,
+        output_channels: eng.output_channels,
         device_name: eng.device_name.clone(),
     })
 }
@@ -163,6 +197,7 @@ pub fn set_output_device(
     let new_rx = new_engine.telemetry_rx.take();
     let info = EngineInfo {
         sample_rate: new_engine.sample_rate,
+        output_channels: new_engine.output_channels,
         device_name: new_engine.device_name.clone(),
     };
 
@@ -195,6 +230,10 @@ pub fn set_output_device(
     // Swap active engine (dropping old cpal stream off the audio thread)
     {
         let mut eng = state.engine.lock().map_err(|e| e.to_string())?;
+        new_engine.click_routing = eng.click_routing;
+        let _ = new_engine
+            .cmd_tx
+            .push(EngineCmd::SetClickRouting(eng.click_routing));
         *eng = new_engine;
     }
 
@@ -315,6 +354,16 @@ pub fn set_groove_follow_key(state: State<'_, AppState>, follow: bool) -> Result
 #[tauri::command]
 pub fn set_loop_region(state: State<'_, AppState>, region: LoopRegion) -> Result<(), String> {
     push_cmd(&state, EngineCmd::SetLoop(region))
+}
+
+#[tauri::command]
+pub fn cue_section(state: State<'_, AppState>, region: Option<LoopRegion>) -> Result<(), String> {
+    if region.is_some_and(|r| {
+        !r.a_sec.is_finite() || !r.b_sec.is_finite() || r.a_sec < 0.0 || r.b_sec <= r.a_sec + 0.05
+    }) {
+        return Err("Section must have a valid start and end".into());
+    }
+    push_cmd(&state, EngineCmd::CueSection(region))
 }
 
 #[tauri::command]
@@ -616,6 +665,22 @@ pub fn trigger_count_in(state: State<'_, AppState>) -> Result<(), String> {
     push_cmd(&state, EngineCmd::TriggerCountIn)
 }
 
+#[tauri::command]
+pub fn set_click_routing(state: State<'_, AppState>, routing: ClickRouting) -> Result<(), String> {
+    let mut engine = state.engine.lock().map_err(|e| e.to_string())?;
+    engine
+        .cmd_tx
+        .push(EngineCmd::SetClickRouting(routing))
+        .map_err(|_| "Audio command queue full".to_string())?;
+    engine.click_routing = routing;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn test_click_output(state: State<'_, AppState>) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::TestClick)
+}
+
 // ── Layer 2 step sequencer (prototype) ──────────────────────────────────────
 
 #[tauri::command]
@@ -624,6 +689,18 @@ pub fn set_percussion_pattern_mode(
     enabled: bool,
 ) -> Result<(), String> {
     push_cmd(&state, EngineCmd::SetPercussionPatternMode(enabled))
+}
+
+#[tauri::command]
+pub fn set_pattern(state: State<'_, AppState>, pattern: Pattern) -> Result<(), String> {
+    if !(1..=MAX_STEPS as u8).contains(&pattern.length_steps)
+        || !(1..=16).contains(&pattern.steps_per_bar)
+        || !(0.0..=0.6).contains(&pattern.swing)
+        || pattern.grid.iter().flatten().any(|&velocity| velocity > 127)
+    {
+        return Err("Pattern contains invalid steps, swing, or velocities".into());
+    }
+    push_cmd(&state, EngineCmd::SetPattern(pattern))
 }
 
 #[tauri::command]
@@ -756,26 +833,35 @@ pub fn connect_midi_input(
     // The callback runs on the OS MIDI thread. It resolves the binding itself
     // and pushes straight into the engine queue so a pad hit does not pay for
     // a round trip through the webview.
-    hub.connect(&port_name, move |trigger, value, midi_state| {
+    hub.connect(&port_name, move |timestamp, trigger, value, midi_state| {
         let app_state = app.state::<AppState>();
 
         let mut learned = false;
+        let mut error = None;
         let resolved = {
             let Ok(mut st) = midi_state.lock() else {
                 return;
             };
-            if let Some(action) = st.learning.take() {
-                // Learn mode: rebind this trigger and swallow the message.
-                st.bindings.retain(|b| b.action != action && b.trigger != trigger);
-                st.bindings.push(Binding { trigger, action });
-                learned = true;
+            if st.learning.is_some() {
+                if let Some(next) = st.learn_candidate(trigger, value) {
+                    match save_midi_bindings(&app, &next) {
+                        Ok(()) => {
+                            st.finish_learning(next, trigger);
+                            learned = true;
+                        }
+                        Err(err) => error = Some(err),
+                    }
+                }
                 None
             } else {
                 resolve(&mut st, trigger, value)
             }
         };
 
-        if let Some((action, value01)) = resolved {
+        let mut tap_timestamp_us = None;
+        if let Some((MidiAction::TapTempo, _)) = resolved {
+            tap_timestamp_us = Some(timestamp);
+        } else if let Some((action, value01)) = resolved {
             let scenes = app_state
                 .midi_scenes
                 .lock()
@@ -796,6 +882,8 @@ pub fn connect_midi_input(
                     label: trigger.label(),
                     value,
                     learned,
+                    tap_timestamp_us,
+                    error,
                 });
             }
         }
@@ -824,21 +912,30 @@ pub fn cancel_midi_learn(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn clear_midi_binding(state: State<'_, AppState>, action: MidiAction) -> Result<(), String> {
+pub fn clear_midi_binding(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: MidiAction,
+) -> Result<(), String> {
     let hub = state.midi.lock().map_err(|e| e.to_string())?;
-    hub.state
-        .lock()
-        .map_err(|e| e.to_string())?
-        .bindings
-        .retain(|b| b.action != action);
+    let mut st = hub.state.lock().map_err(|e| e.to_string())?;
+    let mut next = st.bindings.clone();
+    next.retain(|b| b.action != action);
+    save_midi_bindings(&app, &next)?;
+    st.replace_bindings(next);
     Ok(())
 }
 
 #[tauri::command]
-pub fn reset_midi_bindings(state: State<'_, AppState>) -> Result<Vec<Binding>, String> {
+pub fn reset_midi_bindings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<Binding>, String> {
     let hub = state.midi.lock().map_err(|e| e.to_string())?;
     let mut st = hub.state.lock().map_err(|e| e.to_string())?;
-    st.bindings = default_bindings();
+    let next = default_bindings();
+    save_midi_bindings(&app, &next)?;
+    st.replace_bindings(next);
     Ok(st.bindings.clone())
 }
 

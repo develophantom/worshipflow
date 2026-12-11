@@ -1,6 +1,9 @@
-import { Circle, Eraser } from "lucide-react";
+import { useState } from "react";
+import { Circle, Eraser, Plus } from "lucide-react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -11,7 +14,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Knob } from "@/components/console/Knob";
 import { cn } from "@/lib/utils";
-import { DRUM_VOICES, useConsole } from "@/state/console";
+import { DEFAULT_DRUM_VOICE_COUNT, DRUM_VOICES, useConsole } from "@/state/console";
 
 const ACCENT_VELOCITY = 127;
 const NORMAL_VELOCITY = 100;
@@ -25,6 +28,8 @@ const GHOST_VELOCITY = 55;
 export function StepGrid() {
   const {
     patternGrid,
+    extraPatternVoices,
+    setExtraPatternVoices,
     handleTogglePatternStep,
     handleSetPatternStep,
     patternLength,
@@ -35,10 +40,39 @@ export function StepGrid() {
     patternRecord,
     handleToggleRecord,
     handlePlayDrum,
+    togglePlay,
+    savedPatterns,
+    savePattern,
+    loadPattern,
+    deletePattern,
     telemetry,
   } = useConsole();
+  const [selectedPattern, setSelectedPattern] = useState("");
+  const [patternName, setPatternName] = useState("");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  const changeLibrary = async (change: () => Promise<void>) => {
+    setPending(true);
+    setError("");
+    try {
+      await change();
+    } catch (err) {
+      setError(`Pattern library: ${err}`);
+    } finally {
+      setPending(false);
+    }
+  };
 
   const steps = Array.from({ length: patternLength }, (_, i) => i);
+  const voices = DRUM_VOICES.map((name, index) => ({
+    name,
+    index,
+    visible: index < DEFAULT_DRUM_VOICE_COUNT ||
+      extraPatternVoices.includes(index) ||
+      patternGrid[index]?.some((velocity) => velocity > 0),
+  }));
+  const availableVoices = voices.filter((voice) => !voice.visible);
   const playhead = telemetry.pattern_mode ? telemetry.pattern_step : -1;
 
   const cycleVelocity = (voice: number, step: number) => {
@@ -56,8 +90,70 @@ export function StepGrid() {
 
   return (
     <div className="flex min-h-0 flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Select value={selectedPattern} disabled={pending || !savedPatterns.length} onValueChange={setSelectedPattern}>
+          <SelectTrigger className="h-7 w-[130px] text-[11px]" aria-label="Saved patterns">
+            <SelectValue placeholder="Saved patterns" />
+          </SelectTrigger>
+          <SelectContent>
+            {savedPatterns.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}
+          </SelectContent>
+        </Select>
+        <Button variant="secondary" size="xs" disabled={pending || !selectedPattern} onClick={() => {
+          const saved = savedPatterns.find((item) => item.id === selectedPattern);
+          if (saved) void changeLibrary(async () => {
+            await loadPattern(saved);
+            setPatternName(saved.name);
+          });
+        }}>Load pattern</Button>
+        <form className="flex items-center gap-1.5" onSubmit={(event) => {
+          event.preventDefault();
+          const name = patternName.trim();
+          if (name && !pending) void changeLibrary(async () => setSelectedPattern(await savePattern(name)));
+        }}>
+          <Input className="h-7 w-[125px]" aria-label="Pattern name" placeholder="Pattern name" maxLength={64} value={patternName} onChange={(event) => setPatternName(event.target.value)} />
+          <Button type="submit" variant="secondary" size="xs" disabled={pending || !patternName.trim()}>Save pattern</Button>
+        </form>
+        {selectedPattern && (
+          <Button variant="ghost" size="xs" disabled={pending} onClick={() => void changeLibrary(async () => {
+            await deletePattern(selectedPattern);
+            setSelectedPattern("");
+            setPatternName("");
+          })}>Delete saved pattern</Button>
+        )}
+        {availableVoices.length > 0 && (
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger asChild>
+              <Button variant="ghost" size="xs" aria-label="Add instrument" title="Add instrument">
+                <Plus className="size-3" /> Add instrument
+              </Button>
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Portal>
+              <DropdownMenu.Content
+                align="start"
+                sideOffset={4}
+                className="z-50 min-w-36 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
+              >
+                {availableVoices.map(({ name, index }) => (
+                  <DropdownMenu.Item
+                    key={index}
+                    className="cursor-pointer rounded-sm px-2 py-1.5 text-xs outline-none data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
+                    onSelect={() => setExtraPatternVoices((previous) => [...previous, index])}
+                  >
+                    {name}
+                  </DropdownMenu.Item>
+                ))}
+              </DropdownMenu.Content>
+            </DropdownMenu.Portal>
+          </DropdownMenu.Root>
+        )}
+        <Button className="ml-auto" variant="secondary" size="xs" onClick={togglePlay}>
+          {telemetry.is_playing ? "Pause" : "Play"}
+        </Button>
+      </div>
+      {error && <p role="alert" className="text-[10px] text-destructive">{error}</p>}
       {/* Beat ruler */}
-      <div className="flex items-center gap-1.5 pl-[58px]">
+      <div className="flex items-center gap-1.5 pl-[82px]">
         {steps.map((s) => (
           <span
             key={s}
@@ -73,13 +169,16 @@ export function StepGrid() {
 
       {/* Voice rows */}
       <div className="flex flex-col gap-[3px]">
-        {DRUM_VOICES.map((voice, v) => (
+        {voices.filter((voice) => voice.visible).map(({ name: voice, index: v }) => (
           <div key={voice} className="flex items-center gap-1.5">
             <button
               onMouseDown={() => handlePlayDrum(v)}
+              onClick={(event) => {
+                if (event.detail === 0) void handlePlayDrum(v);
+              }}
               title={`Play ${voice}${patternRecord ? " (records to the nearest step)" : ""}`}
               className={cn(
-                "etch-label w-[52px] shrink-0 truncate rounded px-1 py-0.5 text-right transition-colors",
+                "etch-label w-[76px] shrink-0 truncate rounded px-1 py-0.5 text-right transition-colors",
                 "hover:bg-knob hover:text-foreground active:bg-primary active:text-primary-foreground",
               )}
             >
@@ -96,6 +195,8 @@ export function StepGrid() {
                     e.shiftKey ? cycleVelocity(v, s) : handleTogglePatternStep(v, s)
                   }
                   title={`${voice} · step ${s + 1}${vel ? ` · velocity ${vel}` : ""}`}
+                  aria-label={`${voice}, step ${s + 1}`}
+                  aria-pressed={vel > 0}
                   className={cn(
                     "h-5 flex-1 rounded-[3px] border transition-colors",
                     vel === 0 &&
@@ -118,7 +219,7 @@ export function StepGrid() {
       </div>
 
       {/* Transport-adjacent controls */}
-      <div className="flex items-center gap-3 pl-[58px]">
+      <div className="flex items-center gap-3 pl-[82px]">
         <div className="flex items-center gap-1.5">
           <span className="etch-label">Length</span>
           <Select

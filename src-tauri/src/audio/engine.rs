@@ -4,7 +4,7 @@ use crate::audio::oneshot::OneShotPool;
 use crate::audio::pad_synth::PadSynth;
 use crate::audio::sequencer::StepSequencer;
 use crate::audio::types::{
-    AudioClip, EngineCmd, LayerId, SlotSwitchMode, SmoothedParam, Telemetry,
+    AudioClip, ClickRouting, EngineCmd, LayerId, LoopRegion, SlotSwitchMode, SmoothedParam, Telemetry,
 };
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -102,6 +102,10 @@ impl Metronome {
         if !self.enabled && self.count_in_remaining_beats == 0 {
             return;
         }
+        self.start_click(is_downbeat);
+    }
+
+    fn start_click(&mut self, is_downbeat: bool) {
         self.click_active = true;
         self.click_time = 0.0;
         self.click_freq = if is_downbeat { 1650.0 } else { 1120.0 };
@@ -165,6 +169,9 @@ pub struct RealtimeDsp {
     active_groove_slot: usize,
     slot_bpm_sync: bool,
     pending_slot_switch: Option<PendingSlotSwitch>,
+    pending_section: Option<LoopRegion>,
+    cued_section: Option<LoopRegion>,
+    section_revision: u32,
     slot_crossfade: Option<SlotCrossfade>,
     percussion_deck: Deck,
     pad_synth: PadSynth,
@@ -185,6 +192,7 @@ pub struct RealtimeDsp {
     master_eq: ThreeBandEq,
     oneshots: OneShotPool,
     metronome: Metronome,
+    click_routing: ClickRouting,
 
     master_peak: f32,
 }
@@ -209,6 +217,9 @@ impl RealtimeDsp {
             active_groove_slot: 0,
             slot_bpm_sync: true,
             pending_slot_switch: None,
+            pending_section: None,
+            cued_section: None,
+            section_revision: 0,
             slot_crossfade: None,
             percussion_deck: Deck::new(sr, true),
             pad_synth: PadSynth::new(sr),
@@ -227,6 +238,7 @@ impl RealtimeDsp {
             master_eq: ThreeBandEq::new(sr),
             oneshots: OneShotPool::new(sr),
             metronome: Metronome::new(sr),
+            click_routing: ClickRouting::Main,
             master_peak: 0.0,
         }
     }
@@ -239,6 +251,26 @@ impl RealtimeDsp {
     #[inline]
     fn active_groove_mut(&mut self) -> &mut Deck {
         &mut self.groove_decks[self.active_groove_slot]
+    }
+
+    #[inline]
+    fn groove_clock_anchor(&self) -> f64 {
+        if let Some((start, _)) = self.active_groove().active_loop_bounds_sec() {
+            start
+        } else {
+            self.cued_section.map_or(0.0, |section| section.a_sec)
+        }
+    }
+
+    fn jump_to_section(&mut self, region: LoopRegion) {
+        self.active_groove_mut().set_loop(region);
+        self.active_groove_mut().seek_sec(region.a_sec);
+        self.track_ended = false;
+        self.cued_section = Some(region);
+        self.section_revision = self.section_revision.wrapping_add(1);
+        self.sync_clock_to_groove(true);
+        self.sync_percussion_to_groove();
+        self.sequencer.reset_step_latch();
     }
 
     #[inline]
@@ -285,7 +317,7 @@ impl RealtimeDsp {
             return;
         }
         let pos_sec = self.active_groove().position_sec();
-        let anchor_sec = self.active_groove().loop_anchor_sec();
+        let anchor_sec = self.groove_clock_anchor();
         let base_bpm = self.effective_base_bpm() as f64;
         let delta_beats = (pos_sec - anchor_sec) * (base_bpm / 60.0);
         let phase = delta_beats.rem_euclid(4.0);
@@ -316,7 +348,7 @@ impl RealtimeDsp {
         let perc_bpm = self.percussion_deck.base_bpm().clamp(40.0, 220.0) as f64;
         let delta_beats = if self.active_groove().has_clip() {
             let pos_sec = self.active_groove().position_sec();
-            let anchor_sec = self.active_groove().loop_anchor_sec();
+            let anchor_sec = self.groove_clock_anchor();
             let groove_bpm = self.effective_base_bpm() as f64;
             (pos_sec - anchor_sec) * (groove_bpm / 60.0)
         } else {
@@ -401,6 +433,8 @@ impl RealtimeDsp {
         }
 
         self.active_groove_slot = slot;
+        self.pending_section = None;
+        self.cued_section = None;
         self.track_ended = false;
         self.sync_deck_rates();
 
@@ -485,6 +519,8 @@ impl RealtimeDsp {
                 self.track_ended = false;
                 self.metronome.count_in_remaining_beats = 0;
                 self.pending_slot_switch = None;
+                self.pending_section = None;
+                self.cued_section = None;
                 self.slot_crossfade = None;
                 for deck in &mut self.groove_decks {
                     deck.seek_sec(0.0);
@@ -496,6 +532,7 @@ impl RealtimeDsp {
             }
             EngineCmd::Seek(sec) => {
                 self.track_ended = false;
+                self.pending_section = None;
                 self.active_groove_mut().seek_sec(sec);
                 self.sync_clock_to_groove(true);
                 self.sync_percussion_to_groove();
@@ -528,7 +565,8 @@ impl RealtimeDsp {
                     && !self.is_playing
                     && self.metronome.count_in_remaining_beats == 0
                     && (self.active_groove().has_clip()
-                        || (self.percussion_active && self.percussion_deck.has_clip()))
+                        || (self.percussion_active
+                            && (self.percussion_pattern_mode || self.percussion_deck.has_clip())))
                 {
                     self.start_playback();
                 }
@@ -558,12 +596,28 @@ impl RealtimeDsp {
                     self.sync_percussion_to_groove();
                 }
             }
+            EngineCmd::CueSection(region) => {
+                self.pending_section = None;
+                if let Some(mut region) = region {
+                    region.b_sec = region.b_sec.min(self.active_groove().duration_sec());
+                    if region.a_sec >= 0.0 && region.b_sec > region.a_sec + 0.05 {
+                        self.pending_slot_switch = None;
+                        if self.is_playing {
+                            self.pending_section = Some(region);
+                        } else {
+                            self.jump_to_section(region);
+                        }
+                    }
+                }
+            }
             EngineCmd::LoadClip { layer, clip } => {
                 let old = match layer {
                     LayerId::Groove => {
                         let slot = self.active_groove_slot;
                         self.track_ended = false;
                         self.slot_crossfade = None;
+                        self.pending_section = None;
+                        self.cued_section = None;
                         self.groove_base_bpms[slot] = Some(clip.base_bpm);
                         let old = self.groove_decks[slot].set_clip(Some(clip));
                         self.beat_phase = 0.0;
@@ -612,6 +666,8 @@ impl RealtimeDsp {
                 self.sync_deck_rates();
                 if idx == self.active_groove_slot {
                     self.track_ended = false;
+                    self.pending_section = None;
+                    self.cued_section = None;
                     self.beat_phase = 0.0;
                     self.bar_count = 0;
                     self.last_beat_index = 255;
@@ -639,6 +695,7 @@ impl RealtimeDsp {
                 if !self.groove_decks[target].has_clip() {
                     return None;
                 }
+                self.pending_section = None;
                 match mode {
                     SlotSwitchMode::Instant => {
                         self.commit_slot_switch(target, 0.012, false);
@@ -688,6 +745,10 @@ impl RealtimeDsp {
             }
             EngineCmd::ClearGrooveSlot { slot } => {
                 let idx = (slot as usize).min(1);
+                if idx == self.active_groove_slot {
+                    self.pending_section = None;
+                    self.cued_section = None;
+                }
                 self.groove_base_bpms[idx] = None;
                 if self
                     .pending_slot_switch
@@ -713,6 +774,8 @@ impl RealtimeDsp {
                         let slot = self.active_groove_slot;
                         self.groove_base_bpms[slot] = None;
                         self.slot_crossfade = None;
+                        self.pending_section = None;
+                        self.cued_section = None;
                         self.groove_decks[slot].set_clip(None)
                     }
                     LayerId::Percussion => {
@@ -826,9 +889,10 @@ impl RealtimeDsp {
                 self.is_playing = false;
                 self.track_ended = false;
                 if self.active_groove().has_clip()
-                    && self.active_groove().active_loop_bounds_sec().is_some()
+                    && (self.active_groove().active_loop_bounds_sec().is_some()
+                        || self.cued_section.is_some())
                 {
-                    let start = self.active_groove().loop_anchor_sec();
+                    let start = self.groove_clock_anchor();
                     self.active_groove_mut().seek_sec(start);
                 }
                 if self.percussion_deck.has_clip() {
@@ -839,27 +903,27 @@ impl RealtimeDsp {
                 self.last_beat_index = 255;
                 self.metronome.count_in_remaining_beats = self.metronome.count_in_bars * 4;
             }
+            EngineCmd::SetClickRouting(routing) => self.click_routing = routing,
+            EngineCmd::TestClick => self.metronome.start_click(true),
 
             // ── Layer 2 step sequencer (prototype) ──
             EngineCmd::SetPercussionPatternMode(on) => {
                 self.percussion_pattern_mode = on;
                 self.sequencer.reset();
-                if on {
-                    // Open the Layer 2 gate so the pattern is audible at once;
-                    // bar-sync in/out still works exactly as it does for a clip.
-                    self.percussion_sync_pending = None;
-                    self.percussion_active = true;
-                    self.percussion_gate.set_target(1.0, 0.02, self.sample_rate);
-                } else {
-                    self.percussion_active = false;
-                    self.percussion_gate.set_target(0.0, 0.02, self.sample_rate);
-                }
+                self.percussion_sync_pending = (on && self.is_playing).then_some(true);
+                self.percussion_active = on && !self.is_playing;
+                self.percussion_gate.set_target(
+                    if self.percussion_active { 1.0 } else { 0.0 },
+                    0.02,
+                    self.sample_rate,
+                );
             }
             EngineCmd::SetPatternStep {
                 voice,
                 step,
                 velocity,
             } => self.sequencer.set_step(voice, step, velocity),
+            EngineCmd::SetPattern(pattern) => self.sequencer.set_pattern(pattern),
             EngineCmd::SetPatternSwing(v) => self.sequencer.set_swing(v),
             EngineCmd::SetPatternLength(v) => self.sequencer.set_length(v),
             EngineCmd::SetPatternStepsPerBar(v) => self.sequencer.set_steps_per_bar(v),
@@ -916,7 +980,7 @@ impl RealtimeDsp {
                 if self.active_groove().has_clip() {
                     let wrapped = self.active_groove_mut().take_loop_wrapped();
                     let pos_sec = self.active_groove().position_sec();
-                    let anchor_sec = self.active_groove().loop_anchor_sec();
+                    let anchor_sec = self.groove_clock_anchor();
                     let delta_beats = (pos_sec - anchor_sec) * (base_bpm / 60.0);
                     let phase = delta_beats.rem_euclid(4.0);
                     self.beat_phase = if phase >= 3.999_999 { 0.0 } else { phase };
@@ -950,7 +1014,10 @@ impl RealtimeDsp {
 
                         // Downbeat bar-sync triggers (Layer 2 Percussion + queued Groove Slot 1<->2)
                         if is_downbeat {
-                            if let Some(pending) = self.pending_slot_switch.take() {
+                            if let Some(section) = self.pending_section.take() {
+                                self.jump_to_section(section);
+                                self.last_beat_index = 0;
+                            } else if let Some(pending) = self.pending_slot_switch.take() {
                                 self.commit_slot_switch(
                                     pending.target_slot,
                                     pending.crossfade_secs,
@@ -1052,8 +1119,12 @@ impl RealtimeDsp {
                     && self.active_groove().is_at_eof()
                     && self.active_groove().has_clip()
                 {
-                    self.is_playing = false;
-                    self.track_ended = true;
+                    if let Some(section) = self.pending_section.take() {
+                        self.jump_to_section(section);
+                    } else {
+                        self.is_playing = false;
+                        self.track_ended = true;
+                    }
                 }
                 self.vocal_attenuator.process(l, r)
             } else {
@@ -1067,7 +1138,7 @@ impl RealtimeDsp {
             // Bar-sync gates whether *steps fire*, not the drum output, so a
             // gate close never chops a ringing tail — and so pads played by
             // hand stay audible even when the pattern is synced out.
-            if self.percussion_pattern_mode && self.is_playing && perc_gate > 0.5 {
+            if self.percussion_pattern_mode && self.is_playing && self.percussion_active {
                 let abs_beats = self.bar_count as f64 * 4.0 + self.beat_phase;
                 self.sequencer.tick(abs_beats);
             } else if !self.is_playing {
@@ -1104,8 +1175,9 @@ impl RealtimeDsp {
             let click = self.metronome.render_sample();
 
             // 8. Sum -> 3-Band Master EQ -> Master Volume -> Soft PA Limiter
-            let sum_l = g_l + p_l + pad_l + rev_l + fx_l + click;
-            let sum_r = g_r + p_r + pad_r + rev_r + fx_r + click;
+            let main_click = if self.click_routing == ClickRouting::Main { click } else { 0.0 };
+            let sum_l = g_l + p_l + pad_l + rev_l + fx_l + main_click;
+            let sum_r = g_r + p_r + pad_r + rev_r + fx_r + main_click;
 
             let (eq_l, eq_r) = self.master_eq.process(sum_l, sum_r);
             let master_g = self.master_volume.next();
@@ -1121,13 +1193,21 @@ impl RealtimeDsp {
             }
 
             let base = frame_idx * channels;
-            if channels == 1 {
-                output[base] = 0.5 * (final_l + final_r);
-            } else {
-                output[base] = final_l;
-                output[base + 1] = final_r;
-                for ch in 2..channels {
-                    output[base + ch] = 0.0;
+            let frame = &mut output[base..base + channels];
+            frame.fill(0.0);
+            let monitor = soft_limit(click * master_g);
+            match (self.click_routing, channels) {
+                (_, 1) => frame[0] = (final_l + final_r) * 0.5,
+                (ClickRouting::Split, _) => {
+                    frame[0] = (final_l + final_r) * 0.5;
+                    frame[1] = monitor;
+                }
+                _ => {
+                    frame[0] = final_l;
+                    frame[1] = final_r;
+                    if self.click_routing == ClickRouting::Aux && channels >= 3 {
+                        frame[2] = monitor;
+                    }
                 }
             }
         }
@@ -1161,6 +1241,9 @@ impl RealtimeDsp {
             count_in_remaining_beats: self.metronome.count_in_remaining_beats,
             active_groove_slot: self.active_groove_slot as u8,
             pending_groove_slot: self.pending_slot_switch.map(|p| p.target_slot as u8),
+            pending_section: self.pending_section,
+            cued_section: self.cued_section,
+            section_revision: self.section_revision,
             slot_crossfade_progress: self.slot_crossfade.map_or(0.0, |xf| {
                 (xf.elapsed_frames as f32 / xf.total_frames.max(1) as f32).clamp(0.0, 1.0)
             }),
@@ -1192,6 +1275,8 @@ pub struct AudioEngineHandle {
     pub gc_rx: Consumer<Arc<AudioClip>>,
     pub telemetry_rx: Option<Output<Telemetry>>,
     pub sample_rate: u32,
+    pub output_channels: u16,
+    pub click_routing: ClickRouting,
     pub device_name: String,
     _stream: Option<cpal::Stream>,
 }
@@ -1256,6 +1341,8 @@ impl AudioEngineHandle {
                 gc_rx,
                 telemetry_rx: Some(telemetry_rx),
                 sample_rate: 48_000,
+                output_channels: 0,
+                click_routing: ClickRouting::Main,
                 device_name: "No Output Device (Offline Mode)".to_string(),
                 _stream: None,
             });
@@ -1374,6 +1461,8 @@ impl AudioEngineHandle {
             gc_rx,
             telemetry_rx: Some(telemetry_rx),
             sample_rate,
+            output_channels: channels as u16,
+            click_routing: ClickRouting::Main,
             device_name,
             _stream: Some(stream),
         })

@@ -13,6 +13,7 @@ import { Switch } from "@/components/ui/switch";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { MidiPanel } from "@/components/console/MidiPanel";
+import { type ClickRouting } from "@/api/engine";
 import { useConsole } from "@/state/console";
 import { ViewShell } from "@/views/LibraryView";
 
@@ -47,6 +48,10 @@ export function SettingsView() {
     metroEnabled,
     metroVol,
     countInBars,
+    clickRouting,
+    handleClickRouting,
+    handleTestClick,
+    powerOn,
     updateMetronome,
     preserveFormants,
     handleTogglePreserveFormants,
@@ -55,6 +60,8 @@ export function SettingsView() {
     theme,
     setTheme,
   } = useConsole();
+  const channels = engineInfo?.output_channels ?? 0;
+  const requiredChannels = clickRouting === "aux" ? 3 : clickRouting === "split" ? 2 : 1;
 
   return (
     <ViewShell title="Settings" subtitle="Engine, click track and stage behaviour">
@@ -184,6 +191,36 @@ export function SettingsView() {
         <div className="flex flex-col gap-2">
           <div className="bg-panel flex flex-col gap-3 rounded-xl border border-border/60 p-3">
             <span className="etch-label">Click track</span>
+            <SettingRow label="Click output" hint={
+              channels < requiredChannels
+                ? `Click muted. This route needs ${requiredChannels} output channels.`
+                : clickRouting === "aux"
+                  ? "House on 1–2, click and count-in on 3"
+                  : clickRouting === "split"
+                    ? "House on the left, click and count-in on the right"
+                    : "Click and count-in share the house mix"
+            }>
+              <div className="flex items-center gap-1.5">
+                <Select value={clickRouting} onValueChange={(route) => void handleClickRouting(route as ClickRouting)}>
+                  <SelectTrigger className="h-7 w-[132px] text-[11px]" aria-label="Click output">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="main">Main mix</SelectItem>
+                    <SelectItem value="split" disabled={channels < 2}>Split left / right</SelectItem>
+                    <SelectItem value="aux" disabled={channels < 3}>Output 3</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={channels < requiredChannels || !powerOn || metroVol === 0}
+                  onClick={handleTestClick}
+                >
+                  Test click
+                </Button>
+              </div>
+            </SettingRow>
             <SettingRow label="Metronome" hint="Audible click on every beat">
               <Switch
                 checked={metroEnabled}

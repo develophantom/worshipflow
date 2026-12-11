@@ -54,7 +54,14 @@ pub fn render_offline_wav(
             clip,
         });
     }
-    if let Some(clip) = percussion_clip {
+    if let Some(pattern) = req.percussion_pattern {
+        dsp.apply_command(EngineCmd::SetPattern(pattern));
+        dsp.apply_command(EngineCmd::SetPercussionPatternMode(true));
+        dsp.apply_command(EngineCmd::ArmLayerBarSync {
+            layer: LayerId::Percussion,
+            active: req.percussion_pattern_active.unwrap_or(true),
+        });
+    } else if let Some(clip) = percussion_clip {
         let _ = dsp.apply_command(EngineCmd::LoadClip {
             layer: LayerId::Percussion,
             clip,
@@ -65,6 +72,9 @@ pub fn render_offline_wav(
     let _ = dsp.apply_command(EngineCmd::SetPitchSemitones(req.pitch_semitones));
     let _ = dsp.apply_command(EngineCmd::SetGrooveFollowKey(req.groove_follow_key));
     let _ = dsp.apply_command(EngineCmd::SetLoop(req.loop_region));
+    if req.loop_region.enabled {
+        dsp.apply_command(EngineCmd::Seek(req.loop_region.a_sec));
+    }
 
     let layers = [LayerId::Groove, LayerId::Percussion, LayerId::Pad];
     for (i, layer) in layers.into_iter().enumerate() {

@@ -7,6 +7,7 @@ import { ShapePanel } from "@/components/console/ShapePanel";
 import { EnginePanel } from "@/components/console/EnginePanel";
 import { TransportWheel } from "@/components/console/TransportWheel";
 import { SlotSwitcherBar } from "@/components/console/SlotSwitcherBar";
+import { SectionBar } from "@/components/console/SectionBar";
 import { BottomBar } from "@/components/console/BottomBar";
 import { cn } from "@/lib/utils";
 import { useConsole } from "@/state/console";
@@ -14,6 +15,7 @@ import { useConsole } from "@/state/console";
 export function StageView() {
   const {
     peaks,
+    grooveMeta,
     telemetry,
     baseBpm,
     loopRegion,
@@ -90,6 +92,8 @@ export function StageView() {
           </div>
         )}
       </section>
+
+      {grooveMeta && <SectionBar key={grooveMeta.path} track={grooveMeta} />}
 
       {/* Dual-deck quick-switch loop queue (Slot 1 <-> Slot 2) */}
       <SlotSwitcherBar />

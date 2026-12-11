@@ -6,15 +6,28 @@
 //! allocations, safe for the real-time audio callback.
 
 use crate::audio::fx::BiquadStereo;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::f32::consts::TAU;
 
 pub const MAX_STEPS: usize = 32;
-pub const NUM_VOICES: usize = 6;
+const ORIGINAL_VOICE_COUNT: usize = 6;
+const PRE_GUIRO_VOICE_COUNT: usize = 10;
+pub const NUM_VOICES: usize = VOICE_NAMES.len();
 
 /// Voice order is fixed and mirrored in the UI.
-/// 0 Kick · 1 Snare · 2 Closed hat · 3 Open hat · 4 Clap · 5 Tom
-pub const VOICE_NAMES: [&str; NUM_VOICES] = ["Kick", "Snare", "Hat", "Open Hat", "Clap", "Tom"];
+pub const VOICE_NAMES: [&str; 11] = [
+    "Kick",
+    "Snare",
+    "Hat",
+    "Open Hat",
+    "Clap",
+    "Tom",
+    "High Conga",
+    "Low Conga",
+    "Shaker",
+    "Cowbell",
+    "Güiro",
+];
 
 /// A pattern grid. Velocities are 0 (step off) to 127.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -23,7 +36,24 @@ pub struct Pattern {
     pub length_steps: u8,
     /// 0.0..=0.6 — delays odd-numbered steps by this fraction of a step.
     pub swing: f32,
+    #[serde(deserialize_with = "deserialize_grid")]
     pub grid: [[u8; MAX_STEPS]; NUM_VOICES],
+}
+
+fn deserialize_grid<'de, D>(deserializer: D) -> Result<[[u8; MAX_STEPS]; NUM_VOICES], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let rows = Vec::<[u8; MAX_STEPS]>::deserialize(deserializer)?;
+    if !matches!(
+        rows.len(),
+        ORIGINAL_VOICE_COUNT | PRE_GUIRO_VOICE_COUNT | NUM_VOICES
+    ) {
+        return Err(serde::de::Error::custom("invalid percussion voice count"));
+    }
+    let mut grid = [[0; MAX_STEPS]; NUM_VOICES];
+    grid[..rows.len()].copy_from_slice(&rows);
+    Ok(grid)
 }
 
 impl Default for Pattern {
@@ -155,7 +185,11 @@ impl DrumKit {
                 let freq = 48.0 + 70.0 * (-28.0 * t).exp();
                 self.voices[0].phase = (self.voices[0].phase + freq * inv_sr).fract();
                 let body = (self.voices[0].phase * TAU).sin();
-                let click = if t < 0.004 { (1.0 - t / 0.004) * 0.5 } else { 0.0 };
+                let click = if t < 0.004 {
+                    (1.0 - t / 0.004) * 0.5
+                } else {
+                    0.0
+                };
                 let env = (-7.0 * t).exp() * (t / 0.002).min(1.0);
                 let s = ((body * env + click) * 1.2).tanh() * self.voices[0].gain * 0.85;
                 l += s;
@@ -246,6 +280,77 @@ impl DrumKit {
             }
         }
 
+        // 6 / 7: Congas — tuned skin modes with a short slap transient.
+        for (idx, pitch, decay) in [(6, 235.0, 18.0), (7, 166.0, 14.0)] {
+            if !self.voices[idx].active {
+                continue;
+            }
+            let noise = self.next_noise();
+            let voice = &mut self.voices[idx];
+            let t = voice.time;
+            let bend = 1.0 + 0.08 * (-65.0 * t).exp();
+            voice.phase = (voice.phase + pitch * bend * inv_sr).fract();
+            voice.phase2 = (voice.phase2 + pitch * 1.59 * inv_sr).fract();
+            let body = (voice.phase * TAU).sin() * (-decay * t).exp() * 0.34;
+            let skin = (voice.phase2 * TAU).sin() * (-45.0 * t).exp() * 0.16;
+            let slap = noise * (-240.0 * t).exp() * 0.10;
+            let sample = (body + skin + slap) * (t / 0.001).min(1.0) * voice.gain;
+            l += sample;
+            r += sample;
+            voice.time += inv_sr;
+            voice.active = voice.time < 0.45;
+        }
+
+        // 8: Shaker — a rising burst of filtered grain.
+        if self.voices[8].active {
+            let noise = self.next_noise();
+            let voice = &mut self.voices[8];
+            let high = noise - voice.phase;
+            voice.phase += (noise - voice.phase) * (7_000.0 * inv_sr).min(1.0);
+            let t = voice.time;
+            let envelope = (t / 0.014).min(1.0) * (-29.0 * t).exp();
+            let sample = high * envelope * 0.21 * voice.gain;
+            l += sample * 0.9;
+            r += sample;
+            voice.time += inv_sr;
+            voice.active = voice.time < 0.23;
+        }
+
+        // 9: Cowbell — two bright, inharmonic resonances.
+        if self.voices[9].active {
+            let voice = &mut self.voices[9];
+            let t = voice.time;
+            voice.phase = (voice.phase + 540.0 * inv_sr).fract();
+            voice.phase2 = (voice.phase2 + 845.0 * inv_sr).fract();
+            let metal = (voice.phase * TAU).sin() * 0.65 + (voice.phase2 * TAU).sin();
+            let envelope = (-22.0 * t).exp() * (t / 0.001).min(1.0);
+            let sample = (metal * 1.8).tanh() * envelope * 0.25 * voice.gain;
+            l += sample;
+            r += sample * 0.94;
+            voice.time += inv_sr;
+            voice.active = voice.time < 0.30;
+        }
+
+        // 10: Güiro — a stick decelerating across the ridges of a gourd.
+        if self.voices[10].active {
+            let noise = self.next_noise();
+            let voice = &mut self.voices[10];
+            let t = voice.time;
+            let ridge_rate = 42.0 + 90.0 * (-18.0 * t).exp();
+            voice.phase = (voice.phase + ridge_rate * inv_sr).fract();
+            let ridge = (voice.phase / 0.07).min(1.0) * (-8.0 * voice.phase).exp();
+
+            // Filter the noisy ridge bursts for a dry, woody scrape.
+            voice.phase2 += (noise - voice.phase2) * (18_000.0 * inv_sr).min(1.0);
+            let grit = voice.phase2 * 1.3 - noise * 0.2;
+            let envelope = (t / 0.002).min(1.0) * (1.0 - t / 0.155).max(0.0);
+            let sample = grit * (0.08 + 0.92 * ridge) * envelope * voice.gain * 0.48;
+            l += sample;
+            r += sample * 0.95;
+            voice.time += inv_sr;
+            voice.active = voice.time < 0.155;
+        }
+
         let _ = self.sample_rate;
         (l, r)
     }
@@ -289,6 +394,13 @@ impl StepSequencer {
 
     pub fn pattern(&self) -> &Pattern {
         &self.pattern
+    }
+
+    pub fn set_pattern(&mut self, pattern: Pattern) {
+        self.pattern = pattern;
+        self.set_length(pattern.length_steps);
+        self.set_steps_per_bar(pattern.steps_per_bar);
+        self.set_swing(pattern.swing);
     }
 
     pub fn set_step(&mut self, voice: u8, step: u8, velocity: u8) {
@@ -411,6 +523,41 @@ impl StepSequencer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_patterns_keep_their_steps_and_get_silent_extra_voices() {
+        let mut original = Pattern::default();
+        original.grid[PRE_GUIRO_VOICE_COUNT - 1][7] = 92;
+
+        for voice_count in [ORIGINAL_VOICE_COUNT, PRE_GUIRO_VOICE_COUNT] {
+            let mut saved = serde_json::to_value(original).unwrap();
+            saved["grid"].as_array_mut().unwrap().truncate(voice_count);
+
+            let loaded: Pattern = serde_json::from_value(saved).unwrap();
+            assert_eq!(loaded.grid[..voice_count], original.grid[..voice_count]);
+            assert!(loaded.grid[voice_count..].iter().flatten().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn extra_voices_survive_pattern_round_trip_and_sound_on_their_step() {
+        for voice in ORIGINAL_VOICE_COUNT..NUM_VOICES {
+            let mut seq = StepSequencer::new(48_000);
+            seq.clear();
+            seq.set_step(voice as u8, 1, 100);
+            let saved = serde_json::to_value(seq.pattern()).unwrap();
+            let loaded: Pattern = serde_json::from_value(saved).unwrap();
+            seq.set_pattern(loaded);
+            seq.tick(0.0);
+            assert_eq!(seq.render_frame(), (0.0, 0.0));
+            seq.tick(0.25);
+            assert!(
+                (0..128).any(|_| seq.render_frame().0.abs() > 0.01),
+                "{}",
+                VOICE_NAMES[voice]
+            );
+        }
+    }
 
     /// The clock can hand the same step position to several consecutive
     /// frames; a step must fire exactly once per crossing.

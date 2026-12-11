@@ -12,6 +12,29 @@ export interface LoopRegion {
   enabled: boolean;
 }
 
+export interface SongSection {
+  id: string;
+  name: string;
+  startSec: number;
+  endSec: number;
+}
+
+export type ClickRouting = "main" | "split" | "aux";
+
+export interface PercussionPattern {
+  steps_per_bar: number;
+  length_steps: number;
+  swing: number;
+  grid: number[][];
+}
+
+export interface SavedPattern {
+  id: string;
+  name: string;
+  pattern: PercussionPattern;
+  extraVoices?: number[];
+}
+
 export interface SceneMix {
   volumes: [number, number, number];
   lpf_hz: [number, number, number];
@@ -50,6 +73,9 @@ export interface Telemetry {
   count_in_remaining_beats: number;
   active_groove_slot: number;
   pending_groove_slot: number | null;
+  pending_section: LoopRegion | null;
+  cued_section: LoopRegion | null;
+  section_revision: number;
   slot_crossfade_progress: number;
   /** Layer 2 step sequencer: is it the active source, and where is the playhead. */
   pattern_mode: boolean;
@@ -64,6 +90,7 @@ export interface Telemetry {
 
 export interface EngineInfo {
   sample_rate: number;
+  output_channels: number;
   device_name: string;
 }
 
@@ -78,6 +105,8 @@ export interface ExportRequest {
   duration_secs: number;
   bit_depth: 16 | 24;
   tempo_ratio: number;
+  percussion_pattern?: PercussionPattern;
+  percussion_pattern_active?: boolean;
   pitch_semitones: number;
   groove_follow_key: boolean;
   loop_region: LoopRegion;
@@ -175,6 +204,7 @@ export type MidiTrigger =
 
 export type MidiAction =
   | { kind: "toggle_play" }
+  | { kind: "tap_tempo" }
   | { kind: "stop" }
   | { kind: "trigger_count_in" }
   | { kind: "toggle_pad" }
@@ -203,6 +233,8 @@ export interface MidiFeedback {
   value: number;
   /** True when this message completed a pending Learn. */
   learned: boolean;
+  tap_timestamp_us: number | null;
+  error: string | null;
 }
 
 /** Stable key for comparing actions across the IPC boundary. */
@@ -244,6 +276,7 @@ export const engineApi = {
   setGrooveFollowKey: (follow: boolean) =>
     invoke<void>("set_groove_follow_key", { follow }),
   setLoopRegion: (region: LoopRegion) => invoke<void>("set_loop_region", { region }),
+  cueSection: (region: LoopRegion | null) => invoke<void>("cue_section", { region }),
 
   async pickAndLoadTrack(layer: LayerId): Promise<ClipMetadata | null> {
     const selected = await open({
@@ -341,10 +374,13 @@ export const engineApi = {
     invoke<void>("set_metronome", { enabled, volume, countInBars }),
 
   triggerCountIn: () => invoke<void>("trigger_count_in"),
+  setClickRouting: (routing: ClickRouting) => invoke<void>("set_click_routing", { routing }),
+  testClickOutput: () => invoke<void>("test_click_output"),
 
   // ── Layer 2 step sequencer (prototype) ──
   setPercussionPatternMode: (enabled: boolean) =>
     invoke<void>("set_percussion_pattern_mode", { enabled }),
+  setPattern: (pattern: PercussionPattern) => invoke<void>("set_pattern", { pattern }),
   setPatternStep: (voice: number, step: number, velocity: number) =>
     invoke<void>("set_pattern_step", { voice, step, velocity }),
   setPatternSwing: (swing: number) => invoke<void>("set_pattern_swing", { swing }),
@@ -411,6 +447,40 @@ async function getStore(): Promise<Store> {
 }
 
 export const presetStore = {
+  async loadSections(path: string): Promise<SongSection[]> {
+    const store = await getStore();
+    return (await store.get<SongSection[]>(`sections:${path}`)) ?? [];
+  },
+
+  async saveSections(path: string, sections: SongSection[]): Promise<void> {
+    const store = await getStore();
+    await store.set(`sections:${path}`, sections);
+    await store.save();
+  },
+
+  async loadPatterns(): Promise<SavedPattern[]> {
+    const store = await getStore();
+    return (await store.get<SavedPattern[]>("percussionPatterns")) ?? [];
+  },
+
+  async savePatterns(patterns: SavedPattern[]): Promise<void> {
+    const store = await getStore();
+    await store.set("percussionPatterns", patterns);
+    await store.save();
+  },
+
+  async loadClickRouting(): Promise<ClickRouting> {
+    const store = await getStore();
+    const route = await store.get<ClickRouting>("clickRouting");
+    return route === "split" || route === "aux" ? route : "main";
+  },
+
+  async saveClickRouting(route: ClickRouting): Promise<void> {
+    const store = await getStore();
+    await store.set("clickRouting", route);
+    await store.save();
+  },
+
   async loadSetlist(): Promise<SetlistItem[]> {
     try {
       const store = await getStore();

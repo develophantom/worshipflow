@@ -54,7 +54,7 @@ pub fn run() {
                 .join("grooveshift-cache");
             app.manage(AppState {
                 engine: Mutex::new(engine),
-                midi: Mutex::new(crate::midi::MidiHub::new()),
+                midi: Mutex::new(crate::midi::MidiHub::new(commands::restore_midi_bindings(app.handle()))),
                 midi_sink: Arc::new(Mutex::new(None)),
                 midi_scenes: Arc::new(Mutex::new(Vec::new())),
                 telemetry_rx,
@@ -86,6 +86,7 @@ pub fn run() {
             commands::set_preserve_formants,
             commands::set_groove_follow_key,
             commands::set_loop_region,
+            commands::cue_section,
             commands::load_audio_file,
             commands::load_groove_slot,
             commands::switch_groove_slot,
@@ -106,8 +107,11 @@ pub fn run() {
             commands::set_vocal_reduce,
             commands::set_metronome,
             commands::trigger_count_in,
+            commands::set_click_routing,
+            commands::test_click_output,
             commands::set_percussion_pattern_mode,
             commands::set_pattern_step,
+            commands::set_pattern,
             commands::set_pattern_swing,
             commands::set_pattern_length,
             commands::set_pattern_steps_per_bar,
