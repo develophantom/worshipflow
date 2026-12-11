@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod commands;
+pub mod midi;
 
 use audio::engine::AudioEngineHandle;
 use audio::types::Telemetry;
@@ -53,6 +54,9 @@ pub fn run() {
                 .join("grooveshift-cache");
             app.manage(AppState {
                 engine: Mutex::new(engine),
+                midi: Mutex::new(crate::midi::MidiHub::new()),
+                midi_sink: Arc::new(Mutex::new(None)),
+                midi_scenes: Arc::new(Mutex::new(Vec::new())),
                 telemetry_rx,
                 loaded_clips: Mutex::new([None, None]),
                 loaded_groove_slots: Mutex::new([None, None]),
@@ -102,6 +106,26 @@ pub fn run() {
             commands::set_vocal_reduce,
             commands::set_metronome,
             commands::trigger_count_in,
+            commands::set_percussion_pattern_mode,
+            commands::set_pattern_step,
+            commands::set_pattern_swing,
+            commands::set_pattern_length,
+            commands::set_pattern_steps_per_bar,
+            commands::clear_pattern,
+            commands::set_pattern_record,
+            commands::trigger_drum_voice,
+            commands::list_midi_inputs,
+            commands::midi_status,
+            commands::subscribe_midi,
+            commands::set_midi_scenes,
+            commands::connect_midi_input,
+            commands::disconnect_midi_input,
+            commands::list_midi_bindings,
+            commands::start_midi_learn,
+            commands::cancel_midi_learn,
+            commands::clear_midi_binding,
+            commands::reset_midi_bindings,
+            commands::midi_notify_value,
             commands::export_wav,
             commands::subscribe_telemetry,
         ])

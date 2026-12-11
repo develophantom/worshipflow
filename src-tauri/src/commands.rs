@@ -8,11 +8,15 @@ use crate::audio::types::{
     midi_to_key_name, AudioClip, ClipMetadata, EngineCmd, ExportRequest, LayerId, LoopRegion,
     SceneMix, SlotSwitchMode, Telemetry,
 };
+use crate::midi::{
+    action_to_commands, default_bindings, resolve, Binding, MidiAction, MidiFeedback, MidiHub,
+    MidiPortInfo,
+};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{ipc::Channel, State};
+use tauri::{ipc::Channel, AppHandle, Manager, State};
 use triple_buffer::Output;
 
 const CLIP_CACHE_CAPACITY: usize = 8;
@@ -44,6 +48,12 @@ pub struct AppState {
     pub cache_dir: PathBuf,
     /// Active 30 Hz telemetry channel sink pushed from the background ticker thread.
     pub telemetry_sink: Arc<Mutex<Option<Channel<Telemetry>>>>,
+    /// MIDI control surface: live connection plus the binding map.
+    pub midi: Mutex<MidiHub>,
+    /// Channel the MIDI thread uses to report activity and completed Learns.
+    pub midi_sink: Arc<Mutex<Option<Channel<MidiFeedback>>>>,
+    /// Scene mixes registered by the frontend so MIDI can recall them in Rust.
+    pub midi_scenes: Arc<Mutex<Vec<SceneMix>>>,
 }
 
 /// Shared loader: checks 1) in-memory LRU (< 1ms), 2) persistent SSD cache (~50-150ms),
@@ -606,6 +616,67 @@ pub fn trigger_count_in(state: State<'_, AppState>) -> Result<(), String> {
     push_cmd(&state, EngineCmd::TriggerCountIn)
 }
 
+// ── Layer 2 step sequencer (prototype) ──────────────────────────────────────
+
+#[tauri::command]
+pub fn set_percussion_pattern_mode(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::SetPercussionPatternMode(enabled))
+}
+
+#[tauri::command]
+pub fn set_pattern_step(
+    state: State<'_, AppState>,
+    voice: u8,
+    step: u8,
+    velocity: u8,
+) -> Result<(), String> {
+    push_cmd(
+        &state,
+        EngineCmd::SetPatternStep {
+            voice,
+            step,
+            velocity,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn set_pattern_swing(state: State<'_, AppState>, swing: f32) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::SetPatternSwing(swing))
+}
+
+#[tauri::command]
+pub fn set_pattern_length(state: State<'_, AppState>, steps: u8) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::SetPatternLength(steps))
+}
+
+#[tauri::command]
+pub fn set_pattern_steps_per_bar(state: State<'_, AppState>, steps: u8) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::SetPatternStepsPerBar(steps))
+}
+
+#[tauri::command]
+pub fn clear_pattern(state: State<'_, AppState>) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::ClearPattern)
+}
+
+#[tauri::command]
+pub fn set_pattern_record(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::SetPatternRecord(enabled))
+}
+
+#[tauri::command]
+pub fn trigger_drum_voice(
+    state: State<'_, AppState>,
+    voice: u8,
+    velocity: u8,
+) -> Result<(), String> {
+    push_cmd(&state, EngineCmd::TriggerDrumVoice { voice, velocity })
+}
+
 #[tauri::command]
 pub async fn export_wav(
     state: State<'_, AppState>,
@@ -633,5 +704,156 @@ pub fn subscribe_telemetry(
 ) -> Result<(), String> {
     let mut sink = state.telemetry_sink.lock().map_err(|e| e.to_string())?;
     *sink = Some(on_tick);
+    Ok(())
+}
+
+// ── MIDI control surface ────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn list_midi_inputs() -> Vec<MidiPortInfo> {
+    MidiHub::list_ports()
+}
+
+#[tauri::command]
+pub fn midi_status(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    if !hub.is_connected() {
+        return Ok(None);
+    }
+    let st = hub.state.lock().map_err(|e| e.to_string())?;
+    Ok(st.port_name.clone())
+}
+
+#[tauri::command]
+pub fn subscribe_midi(
+    state: State<'_, AppState>,
+    on_event: Channel<MidiFeedback>,
+) -> Result<(), String> {
+    *state.midi_sink.lock().map_err(|e| e.to_string())? = Some(on_event);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_midi_scenes(state: State<'_, AppState>, scenes: Vec<SceneMix>) -> Result<(), String> {
+    *state.midi_scenes.lock().map_err(|e| e.to_string())? = scenes;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn disconnect_midi_input(state: State<'_, AppState>) -> Result<(), String> {
+    state.midi.lock().map_err(|e| e.to_string())?.disconnect();
+    Ok(())
+}
+
+#[tauri::command]
+pub fn connect_midi_input(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    port_name: String,
+) -> Result<(), String> {
+    let mut hub = state.midi.lock().map_err(|e| e.to_string())?;
+
+    // The callback runs on the OS MIDI thread. It resolves the binding itself
+    // and pushes straight into the engine queue so a pad hit does not pay for
+    // a round trip through the webview.
+    hub.connect(&port_name, move |trigger, value, midi_state| {
+        let app_state = app.state::<AppState>();
+
+        let mut learned = false;
+        let resolved = {
+            let Ok(mut st) = midi_state.lock() else {
+                return;
+            };
+            if let Some(action) = st.learning.take() {
+                // Learn mode: rebind this trigger and swallow the message.
+                st.bindings.retain(|b| b.action != action && b.trigger != trigger);
+                st.bindings.push(Binding { trigger, action });
+                learned = true;
+                None
+            } else {
+                resolve(&mut st, trigger, value)
+            }
+        };
+
+        if let Some((action, value01)) = resolved {
+            let scenes = app_state
+                .midi_scenes
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            for cmd in action_to_commands(action, value01, &scenes) {
+                if let Ok(mut eng) = app_state.engine.lock() {
+                    while eng.gc_rx.pop().is_ok() {}
+                    let _ = eng.cmd_tx.push(cmd);
+                }
+            }
+        }
+
+        if let Ok(sink) = app_state.midi_sink.lock() {
+            if let Some(ch) = sink.as_ref() {
+                let _ = ch.send(MidiFeedback {
+                    trigger,
+                    label: trigger.label(),
+                    value,
+                    learned,
+                });
+            }
+        }
+    })
+}
+
+#[tauri::command]
+pub fn list_midi_bindings(state: State<'_, AppState>) -> Result<Vec<Binding>, String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    let st = hub.state.lock().map_err(|e| e.to_string())?;
+    Ok(st.bindings.clone())
+}
+
+#[tauri::command]
+pub fn start_midi_learn(state: State<'_, AppState>, action: MidiAction) -> Result<(), String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    hub.state.lock().map_err(|e| e.to_string())?.learning = Some(action);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_midi_learn(state: State<'_, AppState>) -> Result<(), String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    hub.state.lock().map_err(|e| e.to_string())?.learning = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_midi_binding(state: State<'_, AppState>, action: MidiAction) -> Result<(), String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    hub.state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .bindings
+        .retain(|b| b.action != action);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reset_midi_bindings(state: State<'_, AppState>) -> Result<Vec<Binding>, String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    let mut st = hub.state.lock().map_err(|e| e.to_string())?;
+    st.bindings = default_bindings();
+    Ok(st.bindings.clone())
+}
+
+/// Tells the MIDI layer that a control moved from somewhere other than MIDI,
+/// so soft-takeover re-arms and the physical fader cannot jump the value.
+#[tauri::command]
+pub fn midi_notify_value(
+    state: State<'_, AppState>,
+    action: MidiAction,
+    value: f32,
+) -> Result<(), String> {
+    let hub = state.midi.lock().map_err(|e| e.to_string())?;
+    hub.state
+        .lock()
+        .map_err(|e| e.to_string())?
+        .note_external_value(action, value);
     Ok(())
 }

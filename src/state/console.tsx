@@ -35,6 +35,10 @@ import {
   SetlistItem,
   SlotSwitchMode,
   Telemetry,
+  type MidiAction,
+  type MidiBinding,
+  type MidiFeedback,
+  type MidiPortInfo,
 } from "@/api/engine";
 
 /* ────────────────────────────────────────────────────────────────────────
@@ -139,6 +143,13 @@ export const DEFAULT_TELEMETRY: Telemetry = {
   active_groove_slot: 0,
   pending_groove_slot: null,
   slot_crossfade_progress: 0,
+  pattern_mode: false,
+  pattern_step: 0,
+  pattern_recording: false,
+  record_revision: 0,
+  record_voice: 0,
+  record_step: 0,
+  record_velocity: 0,
 };
 
 const EMPTY_PEAKS: number[] = [];
@@ -166,6 +177,27 @@ export interface SceneMorph {
   /** 0 at the start of the fade, 1 when the engine has landed on the scene. */
   progress: number;
   totalSecs: number;
+}
+
+/** Layer 2 step sequencer voices, mirroring `audio/sequencer.rs`. */
+export const DRUM_VOICES = ["Kick", "Snare", "Hat", "Open", "Clap", "Tom"] as const;
+export const MAX_PATTERN_STEPS = 32;
+
+/** grid[voice][step] = velocity 0..127, where 0 means the step is off. */
+export type PatternGrid = number[][];
+
+export const DEFAULT_VELOCITY = 100;
+
+/** Must match `Pattern::default()` in audio/sequencer.rs. */
+function defaultPatternGrid(): PatternGrid {
+  const grid: PatternGrid = DRUM_VOICES.map(() =>
+    new Array<number>(MAX_PATTERN_STEPS).fill(0),
+  );
+  for (let s = 0; s < 16; s += 4) grid[0][s] = 110;
+  grid[1][4] = 100;
+  grid[1][12] = 100;
+  for (let s = 0; s < 16; s += 2) grid[2][s] = 70;
+  return grid;
 }
 
 export type ViewId = "stage" | "library" | "mixer" | "setlist" | "settings";
@@ -259,6 +291,22 @@ function useConsoleState() {
   const [activeScene, setActiveScene] = useState("chorus");
   const [sceneFadeSecs, setSceneFadeSecs] = useState(1.8);
   const [soloLayer, setSoloLayer] = useState<LayerId | null>(null);
+
+  // MIDI control surface
+  const [midiPorts, setMidiPorts] = useState<MidiPortInfo[]>([]);
+  const [midiPort, setMidiPort] = useState<string | null>(null);
+  const [midiBindings, setMidiBindings] = useState<MidiBinding[]>([]);
+  const [midiLearning, setMidiLearning] = useState<MidiAction | null>(null);
+  const [midiLast, setMidiLast] = useState<MidiFeedback | null>(null);
+
+  // Layer 2 step sequencer (prototype). The grid is mirrored here so the UI
+  // can render it and persist it; the engine holds the authoritative copy.
+  const [patternMode, setPatternMode] = useState(false);
+  const [patternGrid, setPatternGrid] = useState<PatternGrid>(defaultPatternGrid);
+  const [patternLength, setPatternLength] = useState(16);
+  const [patternSwing, setPatternSwing] = useState(0);
+  const [patternRecord, setPatternRecord] = useState(false);
+  const lastRecordRevRef = useRef(0);
   const preSoloMutesRef = useRef<[boolean, boolean, boolean] | null>(null);
   /** Non-null only while a scene crossfade is in flight. */
   const [sceneMorph, setSceneMorph] = useState<SceneMorph | null>(null);
@@ -1668,6 +1716,26 @@ function useConsoleState() {
   }, [telemetry.duration_sec, updateLoop, flashStatus]);
 
   /* ── Mixer ─────────────────────────────────────────────────────────── */
+
+  /**
+   * Re-arms MIDI soft-takeover whenever a continuous control moves from the
+   * UI or a scene, so a physical fader has to cross the new value before it
+   * takes effect. Fire-and-forget: this must never block a mixer move.
+   */
+  const notifyMidi = useCallback((action: MidiAction, value01: number) => {
+    try {
+      void engineApi
+        .midiNotifyValue(action, Math.min(1, Math.max(0, value01)))
+        .catch(() => undefined);
+    } catch {
+      /* no bridge */
+    }
+  }, []);
+
+  /** Inverse of the log filter sweep used by the MIDI layer. */
+  const filterHzToNorm = (hz: number) =>
+    Math.log(Math.max(300, hz) / 300) / Math.log(20000 / 300);
+
   const handleVolume = useCallback(
     async (idx: 0 | 1 | 2, layer: LayerId, val: number) => {
       if (idx === 0 || idx === 1) cancelPendingFadeOut(false);
@@ -1677,9 +1745,10 @@ function useConsoleState() {
         next[idx] = val;
         return next;
       });
+      notifyMidi({ kind: "set_layer_volume", layer }, val / 1.3);
       await engineApi.setLayerVolume(layer, val, 0.03);
     },
-    [cancelPendingFadeOut],
+    [cancelPendingFadeOut, notifyMidi],
   );
 
   const handleMute = useCallback(
@@ -1697,15 +1766,19 @@ function useConsoleState() {
     [mutes],
   );
 
-  const handleLpf = useCallback(async (idx: 0 | 1 | 2, layer: LayerId, hz: number) => {
-    cancelSceneMorphRef.current?.();
-    setLpfHz((prev) => {
-      const next: [number, number, number] = [...prev];
-      next[idx] = hz;
-      return next;
-    });
-    await engineApi.setLayerFilter(layer, hz);
-  }, []);
+  const handleLpf = useCallback(
+    async (idx: 0 | 1 | 2, layer: LayerId, hz: number) => {
+      cancelSceneMorphRef.current?.();
+      setLpfHz((prev) => {
+        const next: [number, number, number] = [...prev];
+        next[idx] = hz;
+        return next;
+      });
+      notifyMidi({ kind: "set_layer_filter", layer }, filterHzToNorm(hz));
+      await engineApi.setLayerFilter(layer, hz);
+    },
+    [notifyMidi],
+  );
 
   const handleReverb = useCallback(
     async (idx: 0 | 1 | 2, layer: LayerId, send: number) => {
@@ -1719,6 +1792,250 @@ function useConsoleState() {
     },
     [],
   );
+
+  /* ── Layer 2 step sequencer (prototype) ───────────────────────────── */
+
+  /* ── MIDI control surface ─────────────────────────────────────────── */
+
+  const refreshMidiPorts = useCallback(async () => {
+    try {
+      setMidiPorts(await engineApi.listMidiInputs());
+    } catch (err) {
+      flashStatus(`MIDI unavailable: ${err}`);
+    }
+  }, [flashStatus]);
+
+  const refreshMidiBindings = useCallback(async () => {
+    try {
+      setMidiBindings(await engineApi.listMidiBindings());
+    } catch {
+      /* non-fatal */
+    }
+  }, []);
+
+  const handleConnectMidi = useCallback(
+    async (portName: string) => {
+      try {
+        await engineApi.connectMidiInput(portName);
+        setMidiPort(portName);
+        await refreshMidiBindings();
+        flashStatus(`MIDI connected: ${portName}`);
+      } catch (err) {
+        flashStatus(`MIDI connect failed: ${err}`);
+      }
+    },
+    [refreshMidiBindings, flashStatus],
+  );
+
+  const handleDisconnectMidi = useCallback(async () => {
+    try {
+      await engineApi.disconnectMidiInput();
+      setMidiPort(null);
+      flashStatus("MIDI disconnected");
+    } catch (err) {
+      flashStatus(`MIDI disconnect failed: ${err}`);
+    }
+  }, [flashStatus]);
+
+  const handleStartMidiLearn = useCallback(
+    async (action: MidiAction) => {
+      try {
+        await engineApi.startMidiLearn(action);
+        setMidiLearning(action);
+        flashStatus("Learning — move the control you want to bind");
+      } catch (err) {
+        flashStatus(`Learn failed: ${err}`);
+      }
+    },
+    [flashStatus],
+  );
+
+  const handleCancelMidiLearn = useCallback(async () => {
+    try {
+      await engineApi.cancelMidiLearn();
+    } catch {
+      /* non-fatal */
+    }
+    setMidiLearning(null);
+  }, []);
+
+  const handleClearMidiBinding = useCallback(
+    async (action: MidiAction) => {
+      try {
+        await engineApi.clearMidiBinding(action);
+        await refreshMidiBindings();
+      } catch (err) {
+        flashStatus(`Clear failed: ${err}`);
+      }
+    },
+    [refreshMidiBindings, flashStatus],
+  );
+
+  const handleResetMidiBindings = useCallback(async () => {
+    try {
+      setMidiBindings(await engineApi.resetMidiBindings());
+      flashStatus("MIDI bindings reset to defaults");
+    } catch (err) {
+      flashStatus(`Reset failed: ${err}`);
+    }
+  }, [flashStatus]);
+
+  // Subscribe once to MIDI feedback so Learn can complete and the UI can
+  // show activity. Guarded like the other bridge calls.
+  useEffect(() => {
+    let mounted = true;
+    const guard = (run: () => Promise<unknown>) => {
+      try {
+        void run().catch(() => undefined);
+      } catch {
+        /* no Tauri bridge (e.g. a plain browser) */
+      }
+    };
+
+    guard(async () => {
+      await engineApi.subscribeMidi((feedback) => {
+        if (!mounted) return;
+        setMidiLast(feedback);
+        if (feedback.learned) {
+          setMidiLearning(null);
+          void engineApi
+            .listMidiBindings()
+            .then((b) => mounted && setMidiBindings(b))
+            .catch(() => undefined);
+        }
+      });
+    });
+    guard(async () => {
+      const ports = await engineApi.listMidiInputs();
+      if (mounted) setMidiPorts(ports);
+    });
+    guard(async () => {
+      const active = await engineApi.midiStatus();
+      if (mounted) setMidiPort(active);
+    });
+    guard(async () => {
+      const b = await engineApi.listMidiBindings();
+      if (mounted) setMidiBindings(b);
+    });
+    // Hand the scene table to Rust so MIDI can recall scenes without a
+    // round trip through the webview.
+    guard(() => engineApi.setMidiScenes(MIX_SCENES.map((s) => ({ ...s.mix, crossfade_secs: 1.8 }))));
+
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleTogglePatternMode = useCallback(async () => {
+    const next = !patternMode;
+    setPatternMode(next);
+    try {
+      await engineApi.setPercussionPatternMode(next);
+      flashStatus(
+        next
+          ? "Layer 2 source: step sequencer — press Play to run the pattern"
+          : "Layer 2 source: audio clip",
+      );
+    } catch (err) {
+      flashStatus(`Sequencer unavailable: ${err}`);
+    }
+  }, [patternMode, flashStatus]);
+
+  const handleSetPatternStep = useCallback(
+    async (voice: number, step: number, velocity: number) => {
+      setPatternGrid((prev) => {
+        const next = prev.map((row) => [...row]);
+        next[voice][step] = velocity;
+        return next;
+      });
+      try {
+        await engineApi.setPatternStep(voice, step, velocity);
+      } catch {
+        /* the grid still reflects intent; the engine reports its own errors */
+      }
+    },
+    [],
+  );
+
+  const handleTogglePatternStep = useCallback(
+    (voice: number, step: number) => {
+      const on = patternGrid[voice]?.[step] > 0;
+      handleSetPatternStep(voice, step, on ? 0 : DEFAULT_VELOCITY);
+    },
+    [patternGrid, handleSetPatternStep],
+  );
+
+  const handleSetPatternSwing = useCallback(async (swing: number) => {
+    setPatternSwing(swing);
+    try {
+      await engineApi.setPatternSwing(swing);
+    } catch {
+      /* non-fatal */
+    }
+  }, []);
+
+  const handleSetPatternLength = useCallback(async (steps: number) => {
+    setPatternLength(steps);
+    try {
+      await engineApi.setPatternLength(steps);
+    } catch {
+      /* non-fatal */
+    }
+  }, []);
+
+  const handleToggleRecord = useCallback(async () => {
+    const next = !patternRecord;
+    setPatternRecord(next);
+    try {
+      await engineApi.setPatternRecord(next);
+      flashStatus(
+        next
+          ? "Step-record armed — play pads to write them into the pattern"
+          : "Step-record off",
+      );
+    } catch (err) {
+      flashStatus(`Record arm failed: ${err}`);
+    }
+  }, [patternRecord, flashStatus]);
+
+  const handlePlayDrum = useCallback(async (voice: number, velocity = 110) => {
+    try {
+      await engineApi.triggerDrumVoice(voice, velocity);
+    } catch {
+      /* non-fatal */
+    }
+  }, []);
+
+  const handleClearPattern = useCallback(async () => {
+    setPatternGrid(DRUM_VOICES.map(() => new Array<number>(MAX_PATTERN_STEPS).fill(0)));
+    try {
+      await engineApi.clearPattern();
+      flashStatus("Pattern cleared");
+    } catch (err) {
+      flashStatus(`Clear failed: ${err}`);
+    }
+  }, [flashStatus]);
+
+  // The engine writes recorded steps itself; mirror each one into the local
+  // grid when its revision changes rather than re-fetching the whole pattern.
+  useEffect(() => {
+    const rev = telemetry.record_revision;
+    if (rev === lastRecordRevRef.current) return;
+    lastRecordRevRef.current = rev;
+    if (rev === 0) return;
+    const { record_voice: v, record_step: st, record_velocity: vel } = telemetry;
+    setPatternGrid((prev) => {
+      if (!prev[v] || prev[v][st] === vel) return prev;
+      const next = prev.map((row) => [...row]);
+      next[v][st] = vel;
+      return next;
+    });
+  }, [
+    telemetry.record_revision,
+    telemetry.record_voice,
+    telemetry.record_step,
+    telemetry.record_velocity,
+  ]);
 
   const handleBarSyncPerc = useCallback(async () => {
     const target = !telemetry.percussion_active;
@@ -1753,6 +2070,16 @@ function useConsoleState() {
 
       setActiveScene(preset.id);
       if (preset.mix.volumes[2] > 0.05 && !padEnabled) setPadEnabled(true);
+
+      // The scene moves every continuous control, so every bound fader must
+      // be picked up again before it can take over.
+      LAYERS.forEach((l) => {
+        notifyMidi({ kind: "set_layer_volume", layer: l.id }, preset.mix.volumes[l.index] / 1.3);
+        notifyMidi(
+          { kind: "set_layer_filter", layer: l.id },
+          filterHzToNorm(preset.mix.lpf_hz[l.index]),
+        );
+      });
 
       // Drive the engine and the on-screen morph independently. A failed
       // bridge call must surface in the status bar, not strand the faders
@@ -1807,6 +2134,7 @@ function useConsoleState() {
     [
       cancelPendingFadeOut,
       cancelSceneMorph,
+      notifyMidi,
       activeScene,
       volumes,
       lpfHz,
@@ -1887,10 +2215,14 @@ function useConsoleState() {
     await engineApi.setEq(low, mid, high);
   }, []);
 
-  const handleSetMasterVol = useCallback(async (v: number) => {
-    setMasterVol(v);
-    await engineApi.setMasterVolume(v);
-  }, []);
+  const handleSetMasterVol = useCallback(
+    async (v: number) => {
+      setMasterVol(v);
+      notifyMidi({ kind: "set_master_volume" }, v / 1.25);
+      await engineApi.setMasterVolume(v);
+    },
+    [notifyMidi],
+  );
 
   const handleTogglePower = useCallback(async () => {
     const next = !powerOn;
@@ -2255,6 +2587,31 @@ function useConsoleState() {
     sceneMorph,
     soloLayer,
     handleSolo,
+    midiPorts,
+    midiPort,
+    midiBindings,
+    midiLearning,
+    midiLast,
+    refreshMidiPorts,
+    handleConnectMidi,
+    handleDisconnectMidi,
+    handleStartMidiLearn,
+    handleCancelMidiLearn,
+    handleClearMidiBinding,
+    handleResetMidiBindings,
+    patternMode,
+    handleTogglePatternMode,
+    patternGrid,
+    handleTogglePatternStep,
+    handleSetPatternStep,
+    patternLength,
+    handleSetPatternLength,
+    patternSwing,
+    handleSetPatternSwing,
+    handleClearPattern,
+    patternRecord,
+    handleToggleRecord,
+    handlePlayDrum,
     sceneFadeSecs,
     setSceneFadeSecs,
     handleApplyScene,

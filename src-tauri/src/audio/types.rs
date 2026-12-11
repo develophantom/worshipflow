@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerId {
     Groove,
@@ -196,6 +196,25 @@ pub enum EngineCmd {
         count_in_bars: u8,
     },
     TriggerCountIn,
+
+    // ── Layer 2 step sequencer (prototype) ──
+    /// Swap Layer 2 between its audio clip and the built-in step sequencer.
+    SetPercussionPatternMode(bool),
+    SetPatternStep {
+        voice: u8,
+        step: u8,
+        velocity: u8,
+    },
+    SetPatternSwing(f32),
+    SetPatternLength(u8),
+    SetPatternStepsPerBar(u8),
+    ClearPattern,
+    /// A pad hit played by hand — sounds now, and records when armed.
+    TriggerDrumVoice {
+        voice: u8,
+        velocity: u8,
+    },
+    SetPatternRecord(bool),
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -218,6 +237,16 @@ pub struct Telemetry {
     pub active_groove_slot: u8,
     pub pending_groove_slot: Option<u8>,
     pub slot_crossfade_progress: f32,
+    /// Layer 2 step sequencer: playhead position and whether it is the source.
+    pub pattern_mode: bool,
+    pub pattern_step: u8,
+    pub pattern_recording: bool,
+    /// Bumped on every step-record write; the UI mirrors the step it names
+    /// rather than re-fetching the whole grid.
+    pub record_revision: u32,
+    pub record_voice: u8,
+    pub record_step: u8,
+    pub record_velocity: u8,
 }
 
 /// Click-free per-sample linear smoother for gains, filters, and sends.
